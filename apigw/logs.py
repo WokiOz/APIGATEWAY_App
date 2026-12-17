@@ -32,6 +32,10 @@ class SecretMasker:
             return
         with self._lock:
             if value in self._values:
+                # Relu = utilisé récemment : il passe en fin de liste et survit à l'éviction, même
+                # si des centaines de jetons de courte durée sont passés depuis sa première lecture.
+                del self._values[value]
+                self._values[value] = None
                 return
             self._values[value] = None
             while len(self._values) > self.MAX_VALUES:

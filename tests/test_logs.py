@@ -90,3 +90,18 @@ async def test_access_log_line(env, upstream, caplog):
     assert record.upstream_status == 200
     assert record.duration_ms >= 0
     assert record.request_id
+
+
+def test_a_secret_in_use_survives_the_eviction_of_older_values():
+    masker.clear()
+    masker.add("long-lived-secret-value")
+    for number in range(masker.MAX_VALUES - 1):  # le registre est plein
+        masker.add(f"short-lived-token-{number}")
+    masker.add("long-lived-secret-value")  # relu : c'est maintenant la valeur la plus récente
+    for number in range(10):  # de nouvelles valeurs poussent les plus anciennes dehors
+        masker.add(f"newer-token-{number}")
+    assert masker.mask("x long-lived-secret-value y") == "x *** y"
+    assert (
+        masker.mask("short-lived-token-0") == "short-lived-token-0"
+    )  # la plus ancienne est partie
+    assert masker.mask("newer-token-9") == "***"

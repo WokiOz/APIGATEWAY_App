@@ -1,0 +1,7 @@
+{
+  "description": "Projets Aria Automation. Le fournisseur `aria` se connecte puis ajoute le jeton ; la route n'en sait rien. Remplacez l'hôte.",
+  "path": "/aria/projects",
+  "upstream": "https://aria.example/iaas/api/projects",
+  "headers": { "Accept": "application/json" },
+  "auth": "aria"
+}

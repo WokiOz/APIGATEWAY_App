@@ -60,6 +60,7 @@ class Route:
     secrets: frozenset[str]  # noms des secrets référencés (jamais leurs valeurs)
     definition: Mapping[str, Any] = field(repr=False, compare=False)  # JSON tel qu'écrit
     regex: re.Pattern[str] = field(repr=False, compare=False)
+    auth: str | None = None  # nom du fournisseur d'authentification amont (config/auth/)
 
 
 def segments(path: str) -> list[str]:

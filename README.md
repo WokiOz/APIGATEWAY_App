@@ -9,7 +9,8 @@ Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Aut
 - Les secrets ne sont jamais dans le dépôt ni dans les logs.
 
 > **État d'avancement** — livraison par lots, un commit par lot (voir la fin de ce document).
-> Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets.
+> Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets,
+> authentification amont (dont l'auth en 2 étapes).
 
 ## Démarrage rapide
 
@@ -48,14 +49,16 @@ Créez `config/routes/github/org-repos.json` (le nom du fichier est l'identifian
   "description": "Dépôts d'une organisation",
   "path": "/github/orgs/{org}/repos",
   "upstream": "https://api.github.com/orgs/{org}/repos",
-  "headers": {
-    "Accept": "application/vnd.github+json",
-    "Authorization": "Bearer ${secret:GITHUB_TOKEN}"
-  },
+  "headers": { "Accept": "application/vnd.github+json" },
+  "auth": "github",
   "forward_query": ["type"],
   "timeout": 30
 }
 ```
+
+`"auth": "github"` désigne le fournisseur `config/auth/github.json` (voir
+[Authentification vers l'amont](#authentification-vers-lamont)) : la route ne sait pas comment on
+s'authentifie, et ne contient aucun secret.
 
 Quelques secondes après l'enregistrement, la route est en ligne. Elle n'est pas publique : un appel
 sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une route ouverte, ajoutez
@@ -71,6 +74,7 @@ sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une r
 | `headers` | `{}` | En-têtes ajoutés vers l'amont ; ils l'emportent sur ceux du client. `${secret:NOM}` possible. |
 | `forward_headers` | `[]` | En-têtes du client autorisés en plus de `Accept`, `Content-Type`, `User-Agent`, `Accept-Language`. |
 | `forward_query` | `[]` | Paramètres de requête du client autorisés à passer (aucun par défaut). |
+| `auth` | aucune | Nom d'un fournisseur de `config/auth/` : il ajoute le jeton à chaque appel amont. |
 | `public` | `false` | `true` : route ouverte, sans clé. |
 | `timeout` | `30` | Secondes, pour chaque appel amont. |
 | `debug` | `false` | Logs détaillés de l'appel amont et commande `curl` équivalente, secrets masqués. |
@@ -141,17 +145,126 @@ Les valeurs sont masquées deux fois : par le nom (`Authorization`, `password`, 
 remplacés) et par la valeur (tout secret connu). Rien de tout cela n'est jamais renvoyé au
 client. Les logs de debug sont de niveau `INFO` : ils exigent `LOG_LEVEL` ≤ `INFO`.
 
+## Authentification vers l'amont
+
+Une route n'a pas à savoir *comment* la gateway s'authentifie auprès de l'API amont : elle écrit
+`"auth": "aria"`, et le fournisseur `aria` (un fichier de `config/auth/`, identifié par son champ
+`name`) ajoute le jeton à chaque appel. Changer de mode d'authentification, c'est modifier un
+fichier, pas dix routes ; plusieurs routes partagent un fournisseur.
+
+| `type` | Champs | Ce qui part vers l'amont |
+|---|---|---|
+| `bearer` | `token` | `Authorization: Bearer <token>` (ou l'`inject` choisi) |
+| `basic` | `username`, `password` | `Authorization: Basic base64(identifiant:mot de passe)` |
+| `api_key` | `key`, `inject` *(requis)* | la clé, dans l'en-tête ou le paramètre d'URL choisi |
+| `token_exchange` | `token_request`, `token_path`, … | un jeton obtenu par un appel de connexion (ci-dessous) |
+
+`token`, `key` et `password` ne s'écrivent que sous la forme `${secret:NOM}` : une valeur en clair
+fait refuser le fichier. Les types statiques relisent leur secret à chaque requête (rotation
+immédiate). Le schéma complet est
+[`apigw/schemas/auth.schema.json`](apigw/schemas/auth.schema.json).
+
+### Auth en 2 étapes (`token_exchange`)
+
+Étape 1 : un appel de connexion (l'équivalent d'un `curl` de login) échange des secrets contre un
+jeton. Étape 2 : ce jeton accompagne l'appel vers l'API. `config/auth/aria.json` :
+
+```json
+{
+  "name": "aria",
+  "type": "token_exchange",
+  "token_request": {
+    "method": "POST",
+    "url": "https://aria.example/csp/gateway/am/api/login?access_token",
+    "headers": { "Content-Type": "application/json" },
+    "body": { "username": "${secret:ARIA_USER}", "password": "${secret:ARIA_PASSWORD}" }
+  },
+  "token_path": "access_token",
+  "expires_in_path": "expires_in",
+  "default_ttl": 1800,
+  "inject": { "header": "Authorization", "format": "Bearer {token}" }
+}
+```
+
+| Champ | Défaut | Rôle |
+|---|---|---|
+| `token_request.url` *(requis)* | | Service de jetons. Pas de `{param}`, pas de secret dans l'hôte. |
+| `token_request.method` | `POST` | `POST` ou `GET`. |
+| `token_request.body` / `form` | | Corps JSON, **ou** formulaire `application/x-www-form-urlencoded`. `${secret:NOM}` partout. |
+| `token_request.headers` | `{}` | En-têtes de la demande de connexion. |
+| `token_request.timeout` | `15` | Secondes. `verify_ssl` : comme pour une route. |
+| `token_path` *(requis)* | | Où lire le jeton dans la réponse JSON, en notation pointée : `access_token`, `data.token`, `items.0.value`. |
+| `expires_in_path` | | Où lire la durée de vie, en secondes (nombre ou texte). |
+| `default_ttl` | `1800` | Durée de vie (s) quand la réponse n'en donne pas. 86 400 max. |
+| `inject` | `Authorization: Bearer {token}` | Où poser le jeton, voir plus bas. |
+| `debug` | `false` | Journalise la demande de connexion (secrets masqués) et un résumé de la réponse. |
+
+**Ce que fait la gateway**
+
+- **Un seul appel de connexion**, même si 50 requêtes arrivent en même temps : un verrou par
+  fournisseur, les autres attendent le jeton.
+- **Renouvellement 60 s avant l'expiration** (au plus la moitié de la durée de vie, pour les jetons
+  courts). Le jeton vit en mémoire, jamais sur disque.
+- **L'amont répond 401** : le jeton est invalidé, un nouveau est demandé, l'appel est rejoué
+  **une seule fois**. Si 20 requêtes reçoivent ce 401 ensemble, il n'y a qu'un renouvellement.
+  Un jeton obtenu il y a moins de 10 s et déjà refusé n'est pas renouvelé (le problème n'est pas
+  l'expiration : inutile d'insister) ; un type statique n'est jamais rejoué. Dans les deux cas le
+  client reçoit `502 upstream_unauthorized`.
+- **Modifier le fichier du fournisseur** (même juste la description) fait oublier son jeton.
+  **Modifier un secret de connexion** aussi ; corriger un mot de passe refusé relance donc la
+  connexion immédiatement.
+- **Service de jetons en panne** : `502 auth_failed`, avec un message générique et un `request_id` ;
+  la raison précise est dans les logs (`échec d'obtention du jeton`, champ `reason`, et `auth_reason`
+  dans la ligne `request`). La gateway ne rappelle pas le service pendant **5 s**, et **60 s** quand
+  il refuse les identifiants (400, 401, 403) : ni harcèlement, ni compte verrouillé par des
+  tentatives répétées.
+- **Le jeton n'apparaît jamais** : ni dans les logs (il est masqué dès qu'il est connu), ni dans les
+  réponses, ni dans `/health`. L'état d'un fournisseur ne donne que : jeton présent ou non, date
+  d'expiration, dernière connexion, dernière erreur.
+- **Les identifiants du client ne passent jamais** : si le client envoie lui-même l'en-tête (ou le
+  paramètre) que le fournisseur pose, sa valeur est écrasée.
+
+### Où le jeton est posé (`inject`)
+
+```json
+{ "header": "Authorization", "format": "Bearer {token}" }
+{ "header": "X-API-Key" }
+{ "query_param": "access_token" }
+```
+
+`format` contient `{token}` ; sans `format`, le jeton est posé tel quel. Par défaut : `Authorization:
+Bearer {token}`. Une route ne peut pas définir elle-même (dans `headers`) l'en-tête que son
+fournisseur pose : elle est refusée au chargement, plutôt que de laisser deviner qui l'emporte.
+
+### Dépannage
+
+| Constat | Cause probable |
+|---|---|
+| `502 auth_failed` | voir la ligne `échec d'obtention du jeton` dans les logs : `reason` dit si le service est injoignable, lent, s'il refuse les identifiants, ou si `token_path` ne trouve rien. |
+| `502 upstream_unauthorized` | l'API refuse le jeton obtenu (mauvais droits, mauvais `inject`). Mettez `"debug": true` sur la route : le `curl` équivalent est dans les logs. |
+| `500 misconfigured` | un secret du fournisseur manque (`secret introuvable pour un fournisseur d'authentification`). |
+| `route refusée … fournisseur inconnu` | le `name` du fichier de `config/auth/` ne correspond pas à `"auth"`, ou ce fichier est refusé (cherchez `fournisseur d'authentification refusé`). |
+
+### Ajouter un type de fournisseur
+
+(OAuth2 `client_credentials`, GitHub App…) : une classe qui hérite de `Provider` dans
+`apigw/auth_upstream.py` (méthode `credential()`, et `rejected()` si un 401 peut se réparer), une
+ligne dans `PROVIDER_TYPES`, et un bloc `if/then` dans `auth.schema.json`.
+
 ## Rechargement à chaud
 
-La gateway surveille `CONFIG_DIR` : un fichier ajouté, modifié ou supprimé est pris en compte
+La gateway surveille `CONFIG_DIR` (`routes/` et `auth/`) : un fichier ajouté, modifié ou supprimé est pris en compte
 après `RELOAD_DEBOUNCE_MS` (300 ms par défaut), sans redémarrage ni coupure.
 
 - Un fichier **invalide est refusé** avec une erreur claire dans les logs ; les autres routes ne
   sont pas touchées. S'il était déjà chargé, **sa dernière version valide reste en service**.
 - Deux routes de même chemin et de même méthode : la seconde (ordre alphabétique) est refusée.
+  Deux fichiers de `auth/` de même `name` : idem. Une route dont le fournisseur n'existe pas (ou
+  est refusé) est refusée, et redevient valide dès que le fournisseur arrive.
 - Un rescan de sécurité tourne toutes les `RELOAD_INTERVAL_S` secondes, au cas où le disque ne
   remonterait pas les événements (NFS…). `WATCH_POLLING=true` force la surveillance par scrutation.
-- `/health` passe en `degraded` (toujours HTTP 200) tant qu'un fichier est refusé.
+- `/health` passe en `degraded` (toujours HTTP 200) tant qu'un fichier est refusé :
+  `{"status": "degraded", "routes": {"loaded", "errors", "degraded"}, "auth": {"loaded", "errors"}}`.
 - Les certificats d'entreprise (`CERTS_DIR`) ne sont lus qu'au démarrage.
 
 Pour synchroniser le dossier depuis un autre serveur, écrivez **dans** le dossier existant
@@ -164,7 +277,7 @@ surveillé.
 |---|---|---|
 | `PORT` | `18007` | Port d'écoute. |
 | `HOST` | `127.0.0.1` (`0.0.0.0` dans l'image) | Adresse d'écoute. |
-| `CONFIG_DIR` | `./config` (`/code/config`) | Dossier de configuration (contient `routes/`). |
+| `CONFIG_DIR` | `./config` (`/code/config`) | Dossier de configuration (contient `routes/` et, facultatif, `auth/`). |
 | `SECRETS_DIR` | `./secrets` (`/code/secrets`) | Dossier des secrets : un fichier par secret. |
 | `APIGW_SECRET_<NOM>` | | Valeur du secret `NOM` si aucun fichier `SECRETS_DIR/NOM` n'existe. |
 | `CERTS_DIR` | `./certs` (`/code/certs`) | CA d'entreprise ajoutées aux certificats système (`.crt`, `.pem`, `.cer`). |
@@ -188,16 +301,23 @@ Une ligne JSON par événement sur la sortie standard. Chaque requête produit u
  "duration_ms": 3.7, "route": "github/rate-limit", "upstream_status": 200}
 ```
 
+Selon le cas s'ajoutent `auth` (fournisseur utilisé), `auth_retry: true` (l'appel a été rejoué
+après un 401), `error` (code de l'erreur renvoyée) et `auth_reason` (pourquoi le jeton n'a pas pu
+être obtenu).
+
 La query string n'est jamais loggée. Tout secret connu de la gateway est masqué (`***`) dans
 tous les champs de tous les logs, exceptions comprises.
 
 ## Structure du dépôt
 
 ```
-apigw/            le code (≈ 10 modules courts)
+apigw/            le code (≈ 15 modules courts)
   app.py            assemblage Starlette, lifespan
-  gateway.py        le chemin d'une requête : route → contrôle d'accès → amont → réponse
-  config.py         chargement, validation, rechargement à chaud
+  gateway.py        le chemin d'une requête : route → contrôle d'accès → jeton → amont → réponse
+  config.py         rechargement à chaud (routes/ et auth/), assemblage routes ↔ fournisseurs
+  loaders.py        un fichier JSON → une Route ou un AuthConfig, avec tous les contrôles
+  schema.py         validation JSON Schema, messages en français sans valeur citée
+  auth_upstream.py  fournisseurs d'authentification amont, jeton en mémoire, renouvellement
   routes.py         route, correspondance des chemins, paramètres sûrs
   proxy.py          appel amont, liste blanche d'en-têtes, TLS d'entreprise
   secrets.py        ${secret:NOM} : fournisseurs (fichier, variable), résolveur, masque
@@ -216,7 +336,7 @@ Dockerfile  docker-compose.yml  .env.example
 
 ```bash
 pip install -e ".[dev]"
-pytest              # ≈ 140 tests, quelques secondes
+pytest              # ≈ 225 tests, quelques secondes
 ruff check . && ruff format --check .
 ```
 
@@ -226,7 +346,7 @@ ruff check . && ruff format --check .
 |---|---|---|
 | 1 | Socle : routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI | ✅ |
 | 2 | Secrets `${secret:NOM}` (fichier ou variable d'environnement), mode debug | ✅ |
-| 3 | Authentification amont, dont l'auth en 2 étapes | à venir |
+| 3 | Authentification amont : `bearer`, `basic`, `api_key`, `token_exchange` (2 étapes) | ✅ |
 | 4 | Cache, pagination, retries | à venir |
 | 5 | Transformation des données | à venir |
 | 6 | Fichiers JSON déposés (`local_file`) | à venir |

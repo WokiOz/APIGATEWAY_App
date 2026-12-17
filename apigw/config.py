@@ -1,54 +1,39 @@
-"""Chargement, validation et rechargement à chaud de la configuration.
+"""Configuration courante et rechargement à chaud.
 
-Un fichier JSON = une route (``CONFIG_DIR/routes/**/*.json``). Chaque rechargement relit
-tout le dossier, mais ne re-valide que les fichiers dont le contenu a changé (empreinte).
+Un fichier JSON = une route (``CONFIG_DIR/routes/**/*.json``) ou un fournisseur d'authentification
+(``CONFIG_DIR/auth/**/*.json``, dossier facultatif). Chaque rechargement relit tout, mais ne
+re-valide que les fichiers dont le contenu a changé (empreinte).
 
 Règles :
 * un fichier invalide est refusé avec une erreur claire dans les logs, sans toucher aux autres ;
 * si un fichier déjà chargé devient invalide, sa dernière version valide reste en service ;
-* la nouvelle table de routes remplace l'ancienne d'un seul coup : une requête en cours
-  finit avec la table qu'elle a commencé à utiliser.
+* la nouvelle configuration remplace l'ancienne d'un seul coup : une requête en cours finit avec
+  celle qu'elle a commencé à utiliser.
 """
 
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
-import re
 import time
-from collections.abc import Iterator
-from dataclasses import dataclass
-from functools import lru_cache
+import traceback
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
+from types import MappingProxyType
 
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import ValidationError
-
-from .routes import (
-    NEVER_FORWARD_HEADERS,
-    PARAM_RE,
-    PROTOCOL_HEADERS,
-    Route,
-    RouteTable,
-    compile_path,
-    path_shape,
-    segments,
-)
-from .secrets import SecretResolver, references, secret_errors
+from .loaders import AuthConfig, ConfigError, parse_auth, parse_route
+from .routes import Route, RouteTable, path_shape
+from .secrets import SecretResolver
 
 log = logging.getLogger("apigw.config")
 
-SCHEMA_DIR = Path(__file__).parent / "schemas"
 MAX_CONFIG_BYTES = 256 * 1024
-RESERVED_PREFIX = "/_admin"
-RESERVED_PATHS = ("/health",)
-
-
-class ConfigError(ValueError):
-    """Fichier de configuration invalide. Le message est lisible et ne contient aucune valeur."""
+PARSERS: dict[str, Callable[[bytes, str], Route | AuthConfig]] = {
+    "routes": parse_route,
+    "auth": parse_auth,
+}
+REFUSED = {"routes": "route refusée", "auth": "fournisseur d'authentification refusé"}
 
 
 @dataclass(frozen=True)
@@ -63,149 +48,26 @@ class Snapshot:
     routes: RouteTable
     errors: tuple[LoadError, ...] = ()
     loaded_at: float = 0.0
-
-
-# ---------------------------------------------------------------- validation par JSON Schema
-
-
-@lru_cache
-def _validator(kind: str) -> Draft202012Validator:
-    schema = json.loads((SCHEMA_DIR / f"{kind}.schema.json").read_text("utf-8"))
-    Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
-
-
-def schema_errors(kind: str, doc: Any) -> list[str]:
-    """Erreurs de validation en français, triées par emplacement, sans jamais citer une valeur."""
-    found = sorted(
-        _validator(kind).iter_errors(doc), key=lambda e: [str(p) for p in e.absolute_path]
-    )
-    out = []
-    for error in found:
-        where = "/" + "/".join(str(p) for p in error.absolute_path) if error.absolute_path else "/"
-        out.append(f"{where} : {_explain(error)}")
-    return out
-
-
-def _explain(error: ValidationError) -> str:
-    kind = error.validator
-    if kind == "required":
-        name = re.match(r"'(.+?)' is a required property", error.message)
-        return f"champ requis manquant : {name.group(1) if name else '?'}"
-    if kind == "additionalProperties":
-        names = re.findall(r"'([^']+)'", error.message)
-        return f"champ inconnu ou non supporté : {', '.join(names)}"
-    if kind == "type":
-        expected = error.validator_value
-        return (
-            "type incorrect (attendu : "
-            + (", ".join(expected) if isinstance(expected, list) else str(expected))
-            + ")"
-        )
-    if kind == "enum":
-        return "valeur non autorisée (attendu : " + ", ".join(map(str, error.validator_value)) + ")"
-    if kind == "pattern":
-        return str(error.schema.get("description", "format invalide"))
-    message = error.message
-    if isinstance(error.instance, str):
-        message = message.replace(repr(error.instance), "<valeur>")
-    return message
-
-
-# ------------------------------------------------------------------------ construction d'une route
-
-
-def build_route(doc: dict[str, Any], rel_file: str) -> Route:
-    """Contrôles que le JSON Schema ne sait pas exprimer, puis construction de l'objet Route."""
-    route_id = rel_file.removeprefix("routes/").removesuffix(".json")
-    path = doc["path"]
-    if path in RESERVED_PATHS or path == RESERVED_PREFIX or path.startswith(RESERVED_PREFIX + "/"):
-        raise ConfigError(f"chemin réservé à la gateway : {path}")
-    if any(s in {".", ".."} for s in segments(path)):
-        raise ConfigError("'.' et '..' sont interdits dans le chemin")
-    names = PARAM_RE.findall(path)
-    if len(set(names)) != len(names):
-        raise ConfigError("un paramètre de chemin est répété")
-    regex, params = compile_path(path)
-
-    upstream = doc["upstream"]
-    parts = urlsplit(upstream)
-    if "{" in parts.netloc or "}" in parts.netloc:
-        raise ConfigError("l'hôte de `upstream` ne peut contenir ni paramètre ni secret")
-    if not parts.hostname:
-        raise ConfigError("`upstream` : hôte manquant")
-    if parts.username or parts.password:
-        raise ConfigError("`upstream` : pas d'identifiants dans l'URL (utilisez headers ou auth)")
-    for name in PARAM_RE.findall(upstream):
-        if name not in params:
-            raise ConfigError(f"`upstream` utilise {{{name}}}, absent de `path`")
-
-    headers = doc.get("headers", {})
-    for name in doc.get("forward_headers", []):
-        if name.lower() in NEVER_FORWARD_HEADERS:
-            raise ConfigError(f"forward_headers : '{name}' n'est jamais transmis à l'amont")
-    for name in headers:
-        if name.lower() in PROTOCOL_HEADERS:
-            raise ConfigError(f"headers : '{name}' ne peut pas être défini par une route")
-    problems = secret_errors(doc)
-    if problems:
-        raise ConfigError("; ".join(problems))
-
-    verify_ssl = doc.get("verify_ssl", True)
-    if not verify_ssl:
-        log.warning(
-            "verify_ssl désactivé : le certificat de l'amont n'est pas vérifié",
-            extra={"route": route_id, "file": rel_file},
-        )
-    if parts.scheme == "http":
-        log.warning("upstream en HTTP non chiffré", extra={"route": route_id, "file": rel_file})
-
-    return Route(
-        id=route_id,
-        file=rel_file,
-        path=path,
-        methods=tuple(doc.get("methods", ["GET"])),
-        upstream=upstream,
-        upstream_method=doc.get("upstream_method"),
-        upstream_body=doc.get("upstream_body"),
-        headers=dict(headers),
-        forward_headers=frozenset(n.lower() for n in doc.get("forward_headers", [])),
-        forward_query=frozenset(doc.get("forward_query", [])),
-        public=doc.get("public", False),
-        timeout=float(doc.get("timeout", 30)),
-        verify_ssl=verify_ssl,
-        debug=doc.get("debug", False),
-        description=doc.get("description", ""),
-        secrets=references([upstream, headers, doc.get("upstream_body")]),
-        definition=doc,
-        regex=regex,
-    )
-
-
-def parse_route(raw: bytes, rel_file: str) -> Route:
-    try:
-        doc = json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ConfigError(f"JSON invalide : {exc}") from None
-    if not isinstance(doc, dict):
-        raise ConfigError("un objet JSON est attendu à la racine")
-    errors = schema_errors("route", doc)
-    if errors:
-        more = f" (+{len(errors) - 5} autres)" if len(errors) > 5 else ""
-        raise ConfigError("; ".join(errors[:5]) + more)
-    return build_route(doc, rel_file)
-
-
-# ---------------------------------------------------------------------------------- le gestionnaire
+    auth: Mapping[str, AuthConfig] = field(default_factory=lambda: MappingProxyType({}))
 
 
 def _json_files(base: Path) -> Iterator[tuple[str, Path]]:
     """Fichiers .json sous `base` (hors cachés), avec leur chemin relatif à CONFIG_DIR."""
+    if not base.is_dir():
+        return
     for path in sorted(base.rglob("*.json")):
         if any(part.startswith(".") for part in path.relative_to(base).parts):
             continue
         if path.is_file():
             yield path.relative_to(base.parent).as_posix(), path
+
+
+def _kind(rel: str) -> str:
+    return rel.split("/", 1)[0]
+
+
+def _label(item: Route | AuthConfig) -> str:
+    return item.id if isinstance(item, Route) else f"auth:{item.name}"
 
 
 class ConfigManager:
@@ -216,14 +78,15 @@ class ConfigManager:
         self.secrets = secrets
         self.available = False  # le dossier routes/ existe et se lit
         self.snapshot = Snapshot(RouteTable())
-        self._valid: dict[str, tuple[str, Route]] = {}  # fichier -> (empreinte, route valide)
-        self._invalid: dict[str, tuple[str, str]] = {}  # fichier -> (empreinte, message)
+        # fichier -> (empreinte, objet valide) / (empreinte, message d'erreur)
+        self._valid: dict[str, tuple[str, Route | AuthConfig]] = {}
+        self._invalid: dict[str, tuple[str, str]] = {}
         self._conflicts_logged: frozenset[LoadError] = frozenset()
         self._missing_logged: set[tuple[str, str]] = set()
         self._loaded_once = False
 
     def reload(self) -> Snapshot:
-        """Relit le dossier. Appelé depuis un seul thread à la fois (verrou de la gateway)."""
+        """Relit les dossiers. Appelé depuis un seul thread à la fois (verrou de la gateway)."""
         routes_dir = self.config_dir / "routes"
         if not routes_dir.is_dir():
             self.available = False
@@ -231,7 +94,7 @@ class ConfigManager:
             return self.snapshot
         self.available = True
 
-        files = dict(_json_files(routes_dir))
+        files = dict(_json_files(routes_dir)) | dict(_json_files(self.config_dir / "auth"))
         added: list[str] = []
         updated: list[str] = []
         for rel, path in files.items():
@@ -239,11 +102,13 @@ class ConfigManager:
         removed = []
         for rel in (self._valid.keys() | self._invalid.keys()) - files.keys():
             if rel in self._valid:
-                removed.append(self._valid[rel][1].id)
+                removed.append(_label(self._valid[rel][1]))
             self._valid.pop(rel, None)
             self._invalid.pop(rel, None)
 
-        routes, conflicts = self._build_table()
+        auth, auth_conflicts = self._build_auth()
+        routes, route_conflicts = self._build_table(auth)
+        conflicts = auth_conflicts + route_conflicts
         errors = tuple(
             sorted(
                 [
@@ -256,18 +121,22 @@ class ConfigManager:
         )
         if frozenset(conflicts) != self._conflicts_logged:
             for conflict in conflicts:
-                log.error("route refusée", extra={"file": conflict.file, "error": conflict.message})
+                log.error(
+                    REFUSED[_kind(conflict.file)],
+                    extra={"file": conflict.file, "error": conflict.message},
+                )
             self._conflicts_logged = frozenset(conflicts)
 
-        self._check_secrets(routes)
+        self._check_secrets(routes, auth)
         changed = bool(added or updated or removed)
         if changed or errors != self.snapshot.errors or not self._loaded_once:
-            self.snapshot = Snapshot(routes, errors, time.time())
+            self.snapshot = Snapshot(routes, errors, time.time(), MappingProxyType(auth))
         if changed or not self._loaded_once:
             log.info(
                 "configuration chargée",
                 extra={
                     "routes": len(routes),
+                    "auth": len(auth),
                     "added": added,
                     "updated": updated,
                     "removed": removed,
@@ -277,23 +146,40 @@ class ConfigManager:
         self._loaded_once = True
         return self.snapshot
 
-    def missing_secrets(self, route: Route) -> list[str]:
-        """Secrets référencés par la route mais introuvables en ce moment."""
+    # ------------------------------------------------------------------------------- secrets
+
+    def missing_secrets(
+        self, route: Route, auth: Mapping[str, AuthConfig] | None = None
+    ) -> list[str]:
+        """Secrets de la route (et de son fournisseur d'authentification) introuvables."""
+        providers = self.snapshot.auth if auth is None else auth
+        names = set(route.secrets)
+        if route.auth in providers:
+            names |= providers[route.auth].secrets
+        return self._missing(names)
+
+    def _missing(self, names: Iterable[str]) -> list[str]:
         if self.secrets is None:
             return []
-        return sorted(name for name in route.secrets if not self.secrets.has(name))
+        return sorted(name for name in names if not self.secrets.has(name))
 
-    def _check_secrets(self, routes: RouteTable) -> None:
-        """Signale (une fois) les routes dont un secret manque : elles se chargent quand même,
-        et répondent 500 tant que le secret n'existe pas ; l'ajouter suffit à les réparer."""
-        missing = {(r.id, name) for r in routes for name in self.missing_secrets(r)}
-        for route_id, name in sorted(missing - self._missing_logged):
+    def _check_secrets(self, routes: RouteTable, auth: Mapping[str, AuthConfig]) -> None:
+        """Signale (une fois) les routes et fournisseurs dont un secret manque : ils se chargent
+        quand même, et répondent 500 tant que le secret n'existe pas ; l'ajouter suffit."""
+        # Chacun signale ses propres secrets : ceux d'un fournisseur ne sont dits qu'une fois.
+        missing = {(r.id, n) for r in routes for n in self._missing(r.secrets)}
+        missing |= {(f"auth:{a.name}", n) for a in auth.values() for n in self._missing(a.secrets)}
+        for owner, name in sorted(missing - self._missing_logged):
             where = [p.describe(name) for p in self.secrets.providers] if self.secrets else []
+            what = "un fournisseur d'authentification" if owner.startswith("auth:") else "une route"
             log.error(
-                "secret introuvable pour une route",
-                extra={"route": route_id, "secret": name, "searched": where},
+                f"secret introuvable pour {what}",
+                extra={"route" if what == "une route" else "auth": owner, "secret": name}
+                | {"searched": where},
             )
         self._missing_logged = missing
+
+    # --------------------------------------------------------------------- lecture des fichiers
 
     def _load_file(self, rel: str, path: Path, added: list[str], updated: list[str]) -> None:
         try:
@@ -311,28 +197,70 @@ class ConfigManager:
         try:
             if len(raw) > MAX_CONFIG_BYTES:
                 raise ConfigError(f"fichier trop volumineux (max {MAX_CONFIG_BYTES // 1024} Ko)")
-            route = parse_route(raw, rel)
+            item = PARSERS[_kind(rel)](raw, rel)
         except ConfigError as exc:
             self._reject(rel, str(exc), hash_of=digest)
             return
-        (updated if rel in self._valid else added).append(route.id)
-        self._valid[rel] = (digest, route)
+        except Exception as exc:
+            # Un fichier ne doit jamais bloquer le rechargement des autres. On ne logge ni le
+            # message de l'exception (il pourrait citer une valeur du fichier) ni la trace.
+            frame = traceback.extract_tb(exc.__traceback__)[-1]
+            log.error(
+                "erreur inattendue en lisant un fichier",
+                extra={
+                    "file": rel,
+                    "type": type(exc).__name__,
+                    "at": f"{frame.filename}:{frame.lineno}",
+                },
+            )
+            self._reject(rel, "erreur interne en lisant ce fichier (voir les logs)", hash_of=digest)
+            return
+        (updated if rel in self._valid else added).append(_label(item))
+        self._valid[rel] = (digest, item)
         self._invalid.pop(rel, None)
 
     def _reject(self, rel: str, message: str, hash_of: str | None) -> None:
         self._invalid[rel] = (hash_of or "", message)
         log.error(
-            "route refusée",
+            REFUSED[_kind(rel)],
             extra={"file": rel, "error": message, "previous_kept": rel in self._valid},
         )
 
-    def _build_table(self) -> tuple[RouteTable, list[LoadError]]:
-        """Assemble la table ; à forme et méthode identiques, la seconde route est refusée."""
+    # ----------------------------------------------------------------------- assemblage croisé
+
+    def _build_auth(self) -> tuple[dict[str, AuthConfig], list[LoadError]]:
+        """Fournisseurs par nom ; un nom déjà pris refuse le second fichier."""
+        auth: dict[str, AuthConfig] = {}
+        conflicts: list[LoadError] = []
+        for rel in sorted(self._valid):
+            config = self._valid[rel][1]
+            if not isinstance(config, AuthConfig):
+                continue
+            if config.name in auth:
+                owner = auth[config.name].file
+                conflicts.append(
+                    LoadError(
+                        rel, f"conflit : le fournisseur '{config.name}' existe déjà ({owner})"
+                    )
+                )
+                continue
+            auth[config.name] = config
+        return auth, conflicts
+
+    def _build_table(self, auth: Mapping[str, AuthConfig]) -> tuple[RouteTable, list[LoadError]]:
+        """Assemble la table ; à forme et méthode identiques, la seconde route est refusée.
+        Une route dont le fournisseur d'authentification manque ou entre en conflit est refusée."""
         taken: dict[str, list[tuple[set[str], str]]] = {}
         routes: list[Route] = []
         conflicts: list[LoadError] = []
         for rel in sorted(self._valid):
             route = self._valid[rel][1]
+            if not isinstance(route, Route):
+                continue
+            problem = self._auth_problem(route, auth)
+            if problem:
+                conflicts.append(LoadError(rel, problem))
+                continue
             methods = set(route.methods)
             owner = next(
                 (file for used, file in taken.get(path_shape(route.path), []) if used & methods),
@@ -346,3 +274,23 @@ class ConfigManager:
             taken.setdefault(path_shape(route.path), []).append((methods, rel))
             routes.append(route)
         return RouteTable(routes), conflicts
+
+    @staticmethod
+    def _auth_problem(route: Route, auth: Mapping[str, AuthConfig]) -> str | None:
+        if route.auth is None:
+            return None
+        provider = auth.get(route.auth)
+        if provider is None:
+            return (
+                f"fournisseur d'authentification inconnu ou refusé : '{route.auth}' "
+                "(voir config/auth/)"
+            )
+        injected = provider.injection
+        if injected.kind == "header" and injected.name.lower() in {
+            h.lower() for h in route.headers
+        }:
+            return (
+                f"headers : '{injected.name}' est déjà posé par le fournisseur "
+                f"'{provider.name}' (retirez-le de la route)"
+            )
+        return None

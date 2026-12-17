@@ -4,8 +4,8 @@
   "upstream": "https://api.github.com/orgs/{org}/repos?per_page=100",
   "headers": {
     "Accept": "application/vnd.github+json",
-    "Authorization": "Bearer ${secret:GITHUB_TOKEN}",
     "X-GitHub-Api-Version": "2022-11-28"
   },
+  "auth": "github",
   "forward_query": ["type"]
 }

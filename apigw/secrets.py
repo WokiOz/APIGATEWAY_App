@@ -212,27 +212,26 @@ def looks_sensitive(name: str, *, strict: bool = True) -> bool:
     return parts[-1] in (_NAMED_SECRET if strict else _ALWAYS_SECRET)
 
 
-def secret_errors(doc: Mapping[str, Any]) -> list[str]:
-    """Problèmes de secrets dans une route : référence mal écrite, secret écrit en clair."""
+def secret_errors(
+    *, headers: Any, url: str, body: Any, body_name: str = "upstream_body"
+) -> list[str]:
+    """Problèmes de secrets dans une requête décrite par la config : référence mal écrite,
+    secret écrit en clair (en-tête, paramètre d'URL ou champ du corps à nom sensible)."""
     errors: list[str] = []
-    parts = {
-        "headers": doc.get("headers"),
-        "upstream": doc.get("upstream"),
-        "upstream_body": doc.get("upstream_body"),
-    }
+    parts = {"headers": headers, "upstream": url, body_name: body}
     for where, value in parts.items():
         for text in _strings(value):
             if text.count("${secret:") != len(SECRET_REF.findall(text)):
                 errors.append(f"{where} : référence de secret invalide (attendu : ${{secret:NOM}})")
                 break
 
-    for name, value in (doc.get("headers") or {}).items():
+    for name, value in (headers or {}).items():
         if looks_sensitive(name) and value and "${secret:" not in value:
             errors.append(f"headers : '{name}' ressemble à un secret, écrit en clair")
-    for name, value in parse_qsl(urlsplit(doc.get("upstream", "")).query, keep_blank_values=True):
+    for name, value in parse_qsl(urlsplit(url).query, keep_blank_values=True):
         if looks_sensitive(name) and value and "${secret:" not in value:
             errors.append(f"upstream : le paramètre '{name}' ressemble à un secret, écrit en clair")
-    errors.extend(_literal_in_body(doc.get("upstream_body"), "upstream_body"))
+    errors.extend(_literal_in_body(body, body_name))
     if any("en clair" in e for e in errors):
         errors.append("remplacez chaque valeur secrète par ${secret:NOM}")
     return errors

@@ -16,11 +16,12 @@ from starlette.responses import JSONResponse, Response
 
 from . import __version__
 from .auth_inbound import InboundAuth
+from .auth_upstream import AuthError, AuthManager
 from .config import ConfigManager
 from .debug import describe_request, describe_response
 from .errors import GatewayError
-from .proxy import HttpClients, build_request, fetch, to_response
-from .routes import clean_params
+from .proxy import HttpClients, UpstreamRequest, UpstreamResponse, build_request, fetch, to_response
+from .routes import Route, clean_params
 from .secrets import (
     EnvSecrets,
     FileSecrets,
@@ -50,14 +51,14 @@ class Gateway:
         )
         self.config = ConfigManager(settings.config_dir, self.secrets)
         self.inbound = InboundAuth()
-        self.http: HttpClients | None = None
+        self.http = HttpClients(settings.certs_dir)
+        self.auth = AuthManager(self.secrets, self.http)
         self._reload_lock = asyncio.Lock()
         self._watch_task: asyncio.Task[None] | None = None
 
     # ------------------------------------------------------------------------ cycle de vie
 
     async def start(self, *, watch: bool = True) -> None:
-        self.http = HttpClients(self.settings.certs_dir)
         await self.reload()
         if watch:
             self._watch_task = asyncio.create_task(
@@ -76,14 +77,16 @@ class Gateway:
             self._watch_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._watch_task
-        if self.http:
-            await self.http.aclose()
+        await self.http.aclose()
 
     async def reload(self) -> None:
         """Recharge la configuration (un seul rechargement à la fois, hors de la boucle)."""
         async with self._reload_lock:
             try:
-                await asyncio.to_thread(self.config.reload)
+                snapshot = await asyncio.to_thread(self.config.reload)
+                self.auth.update(
+                    snapshot.auth
+                )  # sans await : aucune requête n'intervient entre deux
             except Exception:
                 log.exception("échec du rechargement de la configuration")
 
@@ -98,6 +101,8 @@ class Gateway:
         except GatewayError as exc:
             response = exc.response(request_id)
             fields["error"] = exc.code
+            if isinstance(exc, AuthError):
+                fields["auth_reason"] = exc.reason
         except SecretError as exc:
             # Le client n'apprend rien : ni quel secret, ni où on le cherche. Les logs, si.
             extra: dict[str, Any] = {
@@ -155,9 +160,23 @@ class Gateway:
             raise GatewayError(404, "not_found", "Route inconnue.")
 
         fields["route"] = route.id
+        provider = None
+        if route.auth:
+            provider = self.auth.get(route.auth)
+            if (
+                provider is None
+            ):  # quelques ms après l'ajout d'un fournisseur, le temps du rechargement
+                raise GatewayError(
+                    503,
+                    "auth_unavailable",
+                    "Fournisseur d'authentification en cours de chargement : réessayez.",
+                    {"Retry-After": "1"},
+                )
+            fields["auth"] = provider.name
+
         params = clean_params(match.params)
         body = await self._read_body(request) if method in BODY_METHODS else b""
-        upstream_request = build_request(
+        prepared = build_request(
             route,
             params,
             self.secrets,
@@ -166,16 +185,35 @@ class Gateway:
             query=request.query_params,
             body=body,
         )
+        credential = await provider.credential() if provider else None
+        upstream = await self._call(
+            route,
+            provider.apply(prepared, credential) if provider and credential else prepared,
+            request_id,
+        )
+        if upstream.status == 401 and provider and credential and provider.refreshable:
+            # Jeton refusé (expiré, révoqué) : un seul renouvellement, une seule nouvelle tentative.
+            fresh = await provider.rejected(credential)
+            if fresh is not None:
+                fields["auth_retry"] = True
+                upstream = await self._call(route, provider.apply(prepared, fresh), request_id)
+        fields["upstream_status"] = upstream.status
+        if not route.verify_ssl:
+            fields["verify_ssl"] = False
+        return to_response(upstream)
+
+    async def _call(
+        self, route: Route, request: UpstreamRequest, request_id: str
+    ) -> UpstreamResponse:
+        """Un appel à l'API amont, avec les logs du mode debug de la route."""
         if route.debug:
             log.info(
                 "debug : appel amont",
-                extra={"request_id": request_id, "route": route.id}
-                | describe_request(upstream_request),
+                extra={"request_id": request_id, "route": route.id} | describe_request(request),
             )
-        assert self.http is not None  # défini par start()
         upstream = await fetch(
             self.http.for_route(route),
-            upstream_request,
+            request,
             timeout=route.timeout,
             max_bytes=self.settings.max_upstream_mb * 1024 * 1024,
         )
@@ -185,10 +223,7 @@ class Gateway:
                 extra={"request_id": request_id, "route": route.id}
                 | {"response": describe_response(upstream)},
             )
-        fields["upstream_status"] = upstream.status
-        if not route.verify_ssl:
-            fields["verify_ssl"] = False
-        return to_response(upstream)
+        return upstream
 
     async def _read_body(self, request: Request) -> bytes:
         limit = self.settings.max_body_mb * 1024 * 1024
@@ -210,6 +245,7 @@ class Gateway:
         """Compteurs seulement : l'endpoint est public (sonde du conteneur)."""
         snapshot = self.config.snapshot
         degraded = sum(1 for route in snapshot.routes if self.config.missing_secrets(route))
+        auth_errors = sum(1 for e in snapshot.errors if e.file.startswith("auth/"))
         if not self.config.available:
             status, code = "error", 503
         elif snapshot.errors or degraded:
@@ -221,9 +257,10 @@ class Gateway:
             "version": __version__,
             "routes": {
                 "loaded": len(snapshot.routes),
-                "errors": len(snapshot.errors),
+                "errors": len(snapshot.errors) - auth_errors,
                 "degraded": degraded,  # routes dont un secret manque
             },
+            "auth": {"loaded": len(snapshot.auth), "errors": auth_errors},
         }
         return JSONResponse(body, status_code=code)
 

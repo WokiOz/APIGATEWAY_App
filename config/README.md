@@ -5,11 +5,13 @@ toute modification passe par une pull request relue, puis est déployée sans re
 
 ```
 config/
-└── routes/        une route = un fichier JSON (sous-dossiers libres, ex. routes/github/…)
+├── routes/        une route = un fichier JSON (sous-dossiers libres, ex. routes/github/…)
+└── auth/          un fournisseur d'authentification amont = un fichier JSON (facultatif)
 ```
 
 Le nom du fichier (sans `.json`) est l'identifiant de la route : `routes/github/rate-limit.json`
-devient `github/rate-limit` dans les logs.
+devient `github/rate-limit` dans les logs. Un fournisseur se désigne par son champ `name` :
+une route écrit `"auth": "aria"` pour utiliser `auth/aria.json`.
 
 Les fichiers cachés (commençant par un point) sont ignorés. Un fichier invalide est refusé avec
 une erreur dans les logs, sans toucher aux autres routes ; s'il était déjà chargé, sa dernière

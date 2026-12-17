@@ -87,8 +87,11 @@ class HttpClients:
         client.cookies.jar.set_policy(_NoCookies())
         return client
 
+    def client(self, verify_ssl: bool = True) -> httpx.AsyncClient:
+        return self._verified if verify_ssl else self._unverified
+
     def for_route(self, route: Route) -> httpx.AsyncClient:
-        return self._verified if route.verify_ssl else self._unverified
+        return self.client(route.verify_ssl)
 
     async def aclose(self) -> None:
         await self._verified.aclose()
@@ -96,6 +99,13 @@ class HttpClients:
 
 
 # --------------------------------------------------------------------------- requête et réponse
+
+
+def header_value(name: str, value: str) -> str:
+    """Refuse une valeur d'en-tête avec saut de ligne (injection d'en-tête, secret mal formé)."""
+    if any(char in value for char in "\r\n\x00"):
+        raise SecretError(name, "valeur avec saut de ligne (secret mal formé ?)")
+    return value
 
 
 @dataclass
@@ -139,10 +149,9 @@ def build_request(
     if not out.get("user-agent"):
         out["user-agent"] = f"apigw/{__version__}"
     for name, value in route.headers.items():  # les en-têtes de la route l'emportent
-        resolved = secrets.resolve(substitute(value, params))
-        if any(char in resolved for char in "\r\n\x00"):
-            raise SecretError(f"en-tête {name}", "valeur avec saut de ligne (secret mal formé ?)")
-        out[name.lower()] = resolved
+        out[name.lower()] = header_value(
+            f"en-tête {name}", secrets.resolve(substitute(value, params))
+        )
 
     content: bytes | None = None
     if route.upstream_body is not None:

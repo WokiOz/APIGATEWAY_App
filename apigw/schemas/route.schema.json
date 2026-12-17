@@ -59,6 +59,11 @@
         "description": "nom de paramètre de requête invalide"
       }
     },
+    "auth": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "nom (champ `name`) d'un fournisseur défini dans config/auth/"
+    },
     "public": { "type": "boolean", "default": false },
     "timeout": { "type": "number", "exclusiveMinimum": 0, "maximum": 300, "default": 30 },
     "verify_ssl": { "type": "boolean", "default": true },

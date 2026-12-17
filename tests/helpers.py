@@ -9,7 +9,14 @@ import httpx
 
 from apigw.app import create_app
 from apigw.gateway import Gateway
+from apigw.logs import JsonFormatter
 from apigw.settings import Settings
+
+
+def logged(caplog) -> str:
+    """Tout ce qui aurait été écrit sur la sortie standard, une fois formaté en JSON."""
+    formatter = JsonFormatter()
+    return "\n".join(formatter.format(record) for record in caplog.records)
 
 
 class Env:
@@ -39,6 +46,11 @@ class Env:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         return path
+
+    def auth(self, name: str, **fields) -> Path:
+        """Écrit auth/<name>.json : un fournisseur de ce nom. Une valeur None retire le champ."""
+        doc = {key: value for key, value in {"name": name, **fields}.items() if value is not None}
+        return self.raw(f"auth/{name}.json", json.dumps(doc))
 
     def route(self, name: str, **fields) -> Path:
         """Écrit routes/<name>.json. Une valeur None retire le champ. Publique par défaut."""

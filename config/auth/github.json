@@ -1,0 +1,6 @@
+{
+  "name": "github",
+  "type": "bearer",
+  "description": "Jeton GitHub (PAT ou jeton d'installation d'une GitHub App), lu dans le secret GITHUB_TOKEN.",
+  "token": "${secret:GITHUB_TOKEN}"
+}
