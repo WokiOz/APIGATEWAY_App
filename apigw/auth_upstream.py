@@ -33,6 +33,7 @@ import httpx
 
 from . import __version__
 from .debug import describe_request, describe_response
+from .dotted import dig
 from .errors import GatewayError
 from .loaders import AuthConfig
 from .logs import masker
@@ -72,18 +73,6 @@ class AuthError(GatewayError):
         self.provider = provider
         self.reason = reason  # ne contient jamais de secret : seulement des constats
         self.retry_after = retry_after  # délai avant de réessayer, pour ne pas harceler
-
-
-def dig(data: Any, path: str) -> Any:
-    """Notation pointée : ``data.items.0.token``. None si le chemin n'existe pas."""
-    for part in path.split("."):
-        if isinstance(data, dict) and part in data:
-            data = data[part]
-        elif isinstance(data, list) and part.isdecimal() and int(part) < len(data):
-            data = data[int(part)]
-        else:
-            return None
-    return data
 
 
 # ------------------------------------------------------------------------------- l'interface

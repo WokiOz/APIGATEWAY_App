@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
+from .pagination import Pagination
 from .routes import (
     NEVER_FORWARD_HEADERS,
     PARAM_RE,
@@ -31,6 +32,7 @@ log = logging.getLogger("apigw.config")
 
 RESERVED_PREFIX = "/_admin"
 RESERVED_PATHS = ("/health",)
+IDEMPOTENT = {"GET", "HEAD", "OPTIONS", "PUT", "DELETE"}  # RFC 9110 : on peut les rejouer
 
 
 class ConfigError(ValueError):
@@ -116,6 +118,7 @@ def build_route(doc: dict[str, Any], rel_file: str) -> Route:
 
     verify_ssl = doc.get("verify_ssl", True)
     _warn_transport(parts, verify_ssl, {"route": route_id, "file": rel_file})
+    _check_reliability(doc)
 
     return Route(
         id=route_id,
@@ -137,7 +140,29 @@ def build_route(doc: dict[str, Any], rel_file: str) -> Route:
         definition=doc,
         regex=regex,
         auth=doc.get("auth"),
+        cache_ttl=doc.get("cache_ttl"),
+        cache_errors=doc.get("cache_errors", False),
+        retries=doc.get("retries"),
+        pagination=Pagination.from_doc(doc["pagination"]) if "pagination" in doc else None,
     )
+
+
+def _check_reliability(doc: dict[str, Any]) -> None:
+    """Cache, nouvelles tentatives et pagination : ce qui n'a pas de sens est refusé, pas ignoré."""
+    sent = {doc.get("upstream_method") or method for method in doc.get("methods", ["GET"])}
+    if "cache_errors" in doc and "cache_ttl" not in doc:
+        raise ConfigError("`cache_errors` n'a de sens qu'avec `cache_ttl`")
+    if "cache_ttl" in doc and sent & {"PUT", "PATCH", "DELETE"}:
+        raise ConfigError(
+            "`cache_ttl` : pas de cache pour une requête qui modifie (PUT/PATCH/DELETE)"
+        )
+    if doc.get("retries", 0) > 0 and not sent & IDEMPOTENT:
+        raise ConfigError(
+            "`retries` : rejouer un POST/PATCH pourrait répéter une action ; "
+            "seuls GET, PUT et DELETE sont rejoués"
+        )
+    if "pagination" in doc and sent != {"GET"}:
+        raise ConfigError("`pagination` : seulement pour une requête GET")
 
 
 def parse_route(raw: bytes, rel_file: str) -> Route:

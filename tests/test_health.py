@@ -18,6 +18,7 @@ async def test_health_ok(env):
         "version": __version__,
         "routes": {"loaded": 1, "errors": 0, "degraded": 0},
         "auth": {"loaded": 0, "errors": 0},
+        "cache": {"routes": 0, "ready": True},
     }
 
 

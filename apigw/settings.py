@@ -45,6 +45,7 @@ class Settings:
     config_dir: Path = Path("config")
     certs_dir: Path = Path("certs")
     secrets_dir: Path = Path("secrets")
+    cache_dir: Path = Path("cache")
     log_level: str = "INFO"
     # Rechargement à chaud : délai de regroupement des événements, et rescan de sécurité
     # (utile si le disque ne remonte pas les événements : NFS, certains montages).
@@ -54,6 +55,7 @@ class Settings:
     # Limites
     max_body_mb: int = 5  # corps envoyé par le client (POST/PUT/PATCH)
     max_upstream_mb: int = 50  # réponse de l'API amont
+    cache_max_mb: int = 500  # taille totale du cache disque
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -67,10 +69,12 @@ class Settings:
             config_dir=Path(env.get("CONFIG_DIR", "").strip() or cls.config_dir),
             certs_dir=Path(env.get("CERTS_DIR", "").strip() or cls.certs_dir),
             secrets_dir=Path(env.get("SECRETS_DIR", "").strip() or cls.secrets_dir),
+            cache_dir=Path(env.get("CACHE_DIR", "").strip() or cls.cache_dir),
             log_level=level,
             watch_polling=_bool(env, "WATCH_POLLING", cls.watch_polling),
             reload_debounce_ms=_int(env, "RELOAD_DEBOUNCE_MS", cls.reload_debounce_ms, 50, 10_000),
             reload_interval_s=_int(env, "RELOAD_INTERVAL_S", cls.reload_interval_s, 5, 86_400),
             max_body_mb=_int(env, "MAX_BODY_MB", cls.max_body_mb, 1, 100),
             max_upstream_mb=_int(env, "MAX_UPSTREAM_MB", cls.max_upstream_mb, 1, 1_000),
+            cache_max_mb=_int(env, "CACHE_MAX_MB", cls.cache_max_mb, 1, 1_000_000),
         )

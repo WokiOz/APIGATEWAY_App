@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import email.utils
 import http.cookiejar
 import json
 import logging
 import ssl
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -203,8 +205,28 @@ async def fetch(
         raise GatewayError(502, "upstream_unreachable", "L'API amont est injoignable.") from None
 
 
-def to_response(upstream: UpstreamResponse) -> Response:
-    """Réponse envoyée au client : statut et corps de l'amont, rien d'autre (pas d'en-têtes)."""
+RETRY_AFTER_CAP_S = 86_400.0  # au-delà d'un jour, l'indication ne veut plus rien dire
+
+
+def retry_after(headers: httpx.Headers, now: float | None = None) -> float | None:
+    """`Retry-After` en secondes (nombre ou date HTTP), None s'il est absent ou illisible.
+    Vient de l'amont : ne lève jamais d'exception, et borné à un jour."""
+    value = headers.get("retry-after", "").strip()
+    if not value:
+        return None
+    if value.isascii() and value.isdecimal():
+        return min(float(value), RETRY_AFTER_CAP_S)
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+        seconds = when.timestamp() - (time.time() if now is None else now)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+    return min(max(0.0, seconds), RETRY_AFTER_CAP_S)
+
+
+def to_response(upstream: UpstreamResponse, extra: dict[str, str] | None = None) -> Response:
+    """Réponse envoyée au client : statut et corps de l'amont. Aucun en-tête de l'amont n'est
+    relayé, sauf le type de contenu et, sur 429/503, le délai demandé (`Retry-After`)."""
     if 300 <= upstream.status < 400:
         raise GatewayError(
             502,
@@ -219,4 +241,7 @@ def to_response(upstream: UpstreamResponse) -> Response:
     headers = {}
     if "content-type" in upstream.headers:
         headers["content-type"] = upstream.headers["content-type"]
-    return Response(upstream.body, status_code=upstream.status, headers=headers)
+    wait = retry_after(upstream.headers) if upstream.status in {429, 503} else None
+    if wait is not None:
+        headers["retry-after"] = str(round(wait))
+    return Response(upstream.body, status_code=upstream.status, headers=headers | (extra or {}))

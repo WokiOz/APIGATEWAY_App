@@ -21,6 +21,27 @@ Les routes ne contiennent **jamais** de valeur secrète, seulement des référen
 `${secret:NOM}` (voir « Secrets » dans le README du code). Un en-tête `Authorization`,
 `X-API-Key`… écrit en clair est refusé au chargement.
 
+## Cache, pagination, nouvelles tentatives
+
+Trois champs facultatifs d'une route, expliqués dans le README du code :
+
+```json
+{
+  "cache_ttl": 300,
+  "retries": 2,
+  "pagination": { "method": "link_header", "page_size": 100, "max_pages": 20, "on_partial": "error" }
+}
+```
+
+- `cache_ttl` : garde la réponse de l'amont (en secondes). Modifier le fichier de la route vide
+  son cache.
+- `retries` : nouvelles tentatives sur 429/502/503/504 (2 par défaut, 0 pour aucune) ; jamais pour un POST.
+- `pagination` : suit toutes les pages et rend un seul tableau. `on_partial` choisit ce qui se passe
+  si la liste est incomplète : `"error"` (502, le plus sûr) ou `"header"` (données partielles,
+  signalées par `X-Gateway-Partial: true`).
+
+Exemples : `routes/github/org-repos.json` (en-tête `Link`) et `routes/aria/projects.json` (`$skip`/`$top`).
+
 Valider ce dossier avant de le pousser :
 
 ```bash

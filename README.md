@@ -10,7 +10,8 @@ Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Aut
 
 > **État d'avancement** — livraison par lots, un commit par lot (voir la fin de ce document).
 > Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets,
-> authentification amont (dont l'auth en 2 étapes).
+> authentification amont (dont l'auth en 2 étapes), cache disque, pagination automatique,
+> nouvelles tentatives et surveillance des limites de débit.
 
 ## Démarrage rapide
 
@@ -77,6 +78,10 @@ sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une r
 | `auth` | aucune | Nom d'un fournisseur de `config/auth/` : il ajoute le jeton à chaque appel amont. |
 | `public` | `false` | `true` : route ouverte, sans clé. |
 | `timeout` | `30` | Secondes, pour chaque appel amont. |
+| `cache_ttl` | aucun | Garde la réponse amont ce nombre de secondes (1 à 604 800), voir « Cache ». |
+| `cache_errors` | `false` | Garde aussi les erreurs 4xx/5xx (jamais le 401). Demande `cache_ttl`. |
+| `retries` | `2` | Nouvelles tentatives sur 429/502/503/504 et connexion impossible (0 à 5), voir « Fiabilité ». |
+| `pagination` | aucune | Suit toutes les pages d'une liste et rend un seul tableau, voir « Pagination ». |
 | `debug` | `false` | Logs détaillés de l'appel amont et commande `curl` équivalente, secrets masqués. |
 | `verify_ssl` | `true` | `false` désactive la vérification TLS (avertissement dans les logs). |
 | `description` | | Texte libre. |
@@ -251,6 +256,110 @@ fournisseur pose : elle est refusée au chargement, plutôt que de laisser devin
 `apigw/auth_upstream.py` (méthode `credential()`, et `rejected()` si un 401 peut se réparer), une
 ligne dans `PROVIDER_TYPES`, et un bloc `if/then` dans `auth.schema.json`.
 
+## Cache, pagination et fiabilité
+
+### Cache (`cache_ttl`)
+
+```json
+{ "path": "/github/orgs/{org}/repos", "upstream": "https://api.github.com/orgs/{org}/repos",
+  "cache_ttl": 300 }
+```
+
+La réponse de l'amont est gardée `cache_ttl` secondes ; les demandes suivantes ne dérangent plus
+l'API. La réponse porte `X-Gateway-Cache: hit` (servie du cache), `miss` (venue de l'amont) ou
+`shared` (voir « une seule requête amont »), et le log de la requête dit `cache` et `cache_age_s`.
+
+**Pourquoi sur disque.** Les réponses amont peuvent peser des dizaines de Mo : un cache en mémoire
+grossirait sans borne. Le disque survit à un redémarrage (une API lente n'est pas rappelée à froid
+à chaque déploiement) et le système garde de toute façon les fichiers récents en mémoire. Le prix :
+un volume en écriture (`CACHE_DIR`, nommé `cache` dans `docker-compose.yml`), borné par `CACHE_MAX_MB`.
+Si ce dossier est inutilisable au démarrage, **la gateway fonctionne sans cache** : les requêtes sont
+servies normalement, `/health` passe en `degraded` et l'erreur est dans les logs.
+
+**Ce qui fait la clé** : la route (et sa définition), le fournisseur d'authentification, la méthode,
+l'URL amont complète (paramètres compris), le corps envoyé et les en-têtes envoyés (donc `Accept`).
+Deux demandes qui diffèrent sur l'un d'eux ne se confondent jamais. Le jeton n'en fait pas partie :
+il change toutes les 30 minutes sans changer la réponse, et un renouvellement ne vide pas le cache.
+Les valeurs des secrets, elles, y entrent : changer un secret change la clé, donc une réponse obtenue
+avec l'ancien n'est plus servie. La clé est un hachage SHA-256 : aucun nom de fichier ne contient
+d'adresse, de paramètre ni de secret lisible.
+
+**Ce qui n'est jamais gardé** : les erreurs 4xx/5xx (sauf `cache_errors: true`), le 401 (c'est la
+gateway qui est refusée), les redirections, les réponses de pagination interrompue, les réponses
+de plus du quart de `CACHE_MAX_MB`. `cache_ttl` est refusé pour PUT, PATCH et DELETE.
+
+**Une seule requête amont.** Si dix clients demandent la même chose pendant que l'amont répond,
+un seul appel part et les autres reçoivent son résultat (`shared`), erreur comprise : une API qui
+chancelle n'est pas bombardée.
+
+**Vidage et nettoyage.** Modifier ou supprimer le fichier d'une route vide son cache aussitôt
+(inutile de redémarrer). Les entrées expirées sont retirées chaque minute ; si la taille dépasse
+`CACHE_MAX_MB`, on retire d'abord celles qui expirent le plus tôt, jusqu'à 90 % du budget. Le
+vidage à la demande (`POST /_admin/cache/purge`) arrive avec l'administration (lot 7) ; en
+attendant, vider le volume `cache` suffit. Une entrée abîmée est ignorée et remplacée.
+
+Un fichier du cache ne contient que ce que l'amont a répondu : jamais la requête, de jeton ni de secret.
+
+### Pagination
+
+```json
+{ "path": "/github/orgs/{org}/repos", "upstream": "https://api.github.com/orgs/{org}/repos",
+  "pagination": { "method": "link_header", "page_size": 100, "max_pages": 20 } }
+```
+
+La gateway suit les pages (GET seulement), dans l'ordre, et rend **un seul tableau JSON**. Chaque
+page repasse par l'authentification et les nouvelles tentatives ; le cache garde le résultat
+complet, une seule fois.
+
+| `method` | L'amont… | Options (en plus des communes) |
+|---|---|---|
+| `link_header` | donne la page suivante dans l'en-tête `Link: <…>; rel="next"` (GitHub, GitLab) | |
+| `page_param` | numérote les pages : `?page=1`, `?page=2`… | `page_param` (`page`), `start` (`1`, ou `0`) |
+| `offset_limit` | se lit par tranches : `?offset=0&limit=100`, puis `offset=100`… | `offset_param` (`offset`), `limit_param` (`limit`) |
+| `cursor` | rend un curseur à renvoyer pour la page suivante | `cursor_param` (`cursor`), `next_cursor_path` *(requis)* |
+
+Options communes : `page_size` (taille demandée à l'amont ; avec `page_param`, une page plus courte
+termine la liste), `size_param` (`per_page`), `items_path` (où est la liste quand la page est un
+objet : `data.items` ; *requis* avec `cursor`), `max_pages` (100), `timeout` (durée totale, 120 s) et
+`on_partial`. Les noms de paramètres peuvent être ceux d'OData (`$skip`, `$top`) ou de JSON:API
+(`page[number]`).
+
+**Jamais de liste tronquée en silence.** Si une page échoue, si le délai total ou `max_pages` est
+atteint, la liste est incomplète et `on_partial` décide : `"error"` (défaut) → **502**
+`pagination_incomplete`, rien d'autre n'est renvoyé ; `"header"` → **200** avec les éléments déjà
+lus et l'en-tête `X-Gateway-Partial: true`, que le client doit tester. Dans les deux cas le log
+dit pourquoi (`pagination interrompue`, champ `reason`). Si c'est la **première** page qui est en
+erreur, la réponse de l'amont est relayée telle quelle ; si elle n'est pas une liste JSON : 502
+`pagination_failed`.
+
+Protections : le lien `next` doit rester sur le même serveur (schéma, hôte, port) ; une page
+demandée deux fois (boucle) arrête le parcours ; la taille totale est bornée par `MAX_UPSTREAM_MB`.
+
+### Fiabilité : nouvelles tentatives (`retries`)
+
+Un appel qui échoue est rejoué, avec un délai qui double : **0,5 s, 1 s, 2 s, 4 s, 8 s**. Par défaut
+2 nouvelles tentatives ; `"retries": 0` les supprime, 5 au plus.
+
+- **Quand** : réponses 429, 502, 503, 504, ou connexion impossible. Pas pour un délai dépassé ni
+  pour un certificat refusé (insister n'y change rien), ni pour un 500 ou un 4xx.
+- **`Retry-After`** (nombre de secondes ou date HTTP) est respecté : on attend le plus long du délai
+  et de ce que demande l'amont. Au-delà de 30 s, la gateway ne fait pas patienter le client :
+  elle lui rend la réponse. Sur 429 et 503, `Retry-After` est relayé au client.
+- **Seulement les méthodes sûres à rejouer** : GET, PUT, DELETE (selon la méthode **envoyée à
+  l'amont**). Un POST n'est jamais rejoué ; `retries` > 0 est refusé au chargement pour une route
+  qui n'enverrait que des POST/PATCH.
+- Le renouvellement du jeton sur 401 n'est pas une nouvelle tentative et ne compte pas. Avec la
+  pagination, chaque page a ses propres tentatives.
+- Le log de la requête porte `retries` ; chaque tentative est journalisée (`nouvelle tentative
+  vers l'amont`, avec `reason` et `wait_s`).
+
+### Limites de débit de l'amont
+
+Quand l'amont annonce `X-RateLimit-Limit` / `X-RateLimit-Remaining` (ou `RateLimit-*`) et qu'il
+reste **10 % du quota ou moins**, la gateway écrit un avertissement (`limite de débit amont proche`,
+ou `atteinte` à 0) avec la route, le quota, ce qui reste et l'heure de remise à zéro. Au plus un
+par minute et par route. Ces en-têtes ne sont pas relayés au client.
+
 ## Rechargement à chaud
 
 La gateway surveille `CONFIG_DIR` (`routes/` et `auth/`) : un fichier ajouté, modifié ou supprimé est pris en compte
@@ -264,7 +373,9 @@ après `RELOAD_DEBOUNCE_MS` (300 ms par défaut), sans redémarrage ni coupure.
 - Un rescan de sécurité tourne toutes les `RELOAD_INTERVAL_S` secondes, au cas où le disque ne
   remonterait pas les événements (NFS…). `WATCH_POLLING=true` force la surveillance par scrutation.
 - `/health` passe en `degraded` (toujours HTTP 200) tant qu'un fichier est refusé :
-  `{"status": "degraded", "routes": {"loaded", "errors", "degraded"}, "auth": {"loaded", "errors"}}`.
+  `{"status": "degraded", "routes": {"loaded", "errors", "degraded"}, "auth": {"loaded", "errors"},
+  "cache": {"routes", "ready"}}` (`cache.routes` : routes avec `cache_ttl` ; `ready: false` : dossier
+  du cache inutilisable, donc `degraded` si une route en a besoin).
 - Les certificats d'entreprise (`CERTS_DIR`) ne sont lus qu'au démarrage.
 
 Pour synchroniser le dossier depuis un autre serveur, écrivez **dans** le dossier existant
@@ -286,7 +397,9 @@ surveillé.
 | `RELOAD_DEBOUNCE_MS` | `300` | Attente après le dernier événement avant de recharger. |
 | `RELOAD_INTERVAL_S` | `60` | Rescan de sécurité. |
 | `MAX_BODY_MB` | `5` | Taille max du corps envoyé par un client. |
-| `MAX_UPSTREAM_MB` | `50` | Taille max d'une réponse amont. |
+| `MAX_UPSTREAM_MB` | `50` | Taille max d'une réponse amont (toutes pages d'une pagination comprises). |
+| `CACHE_DIR` | `./cache` (`/code/cache`) | Dossier du cache disque (en écriture). |
+| `CACHE_MAX_MB` | `500` | Taille totale du cache disque. |
 
 `.env.example` les liste toutes. Les variables d'environnement standard `HTTPS_PROXY` / `NO_PROXY`
 sont respectées pour les appels vers l'amont.
@@ -302,8 +415,9 @@ Une ligne JSON par événement sur la sortie standard. Chaque requête produit u
 ```
 
 Selon le cas s'ajoutent `auth` (fournisseur utilisé), `auth_retry: true` (l'appel a été rejoué
-après un 401), `error` (code de l'erreur renvoyée) et `auth_reason` (pourquoi le jeton n'a pas pu
-être obtenu).
+après un 401), `error` (code de l'erreur renvoyée), `auth_reason` (pourquoi le jeton n'a pas pu
+être obtenu), `cache` (`hit`, `miss`, `shared`) et `cache_age_s`, `pages` (pagination), `partial`
+(pourquoi une pagination a été interrompue) et `retries` (nouvelles tentatives faites).
 
 La query string n'est jamais loggée. Tout secret connu de la gateway est masqué (`***`) dans
 tous les champs de tous les logs, exceptions comprises.
@@ -319,7 +433,12 @@ apigw/            le code (≈ 15 modules courts)
   schema.py         validation JSON Schema, messages en français sans valeur citée
   auth_upstream.py  fournisseurs d'authentification amont, jeton en mémoire, renouvellement
   routes.py         route, correspondance des chemins, paramètres sûrs
-  proxy.py          appel amont, liste blanche d'en-têtes, TLS d'entreprise
+  proxy.py          appel amont, liste blanche d'en-têtes, TLS d'entreprise, Retry-After
+  upstream.py       l'appel amont complet : jeton, nouvelles tentatives, pagination, limites de débit
+  cache.py          cache disque (entrées, nettoyage) et regroupement des demandes identiques
+  pagination.py     les quatre méthodes de pagination, agrégation, interruption
+  ratelimit.py      avertissement quand le quota amont s'épuise
+  dotted.py         notation pointée sur du JSON
   secrets.py        ${secret:NOM} : fournisseurs (fichier, variable), résolveur, masque
   debug.py          mode debug : appel amont et curl masqués
   auth_inbound.py   contrôle des appels entrants
@@ -336,7 +455,7 @@ Dockerfile  docker-compose.yml  .env.example
 
 ```bash
 pip install -e ".[dev]"
-pytest              # ≈ 225 tests, quelques secondes
+pytest              # ≈ 500 tests, quelques secondes
 ruff check . && ruff format --check .
 ```
 
@@ -347,7 +466,7 @@ ruff check . && ruff format --check .
 | 1 | Socle : routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI | ✅ |
 | 2 | Secrets `${secret:NOM}` (fichier ou variable d'environnement), mode debug | ✅ |
 | 3 | Authentification amont : `bearer`, `basic`, `api_key`, `token_exchange` (2 étapes) | ✅ |
-| 4 | Cache, pagination, retries | à venir |
+| 4 | Cache disque, pagination, retries, limites de débit amont | ✅ |
 | 5 | Transformation des données | à venir |
 | 6 | Fichiers JSON déposés (`local_file`) | à venir |
 | 7 | Clés clients, administration | à venir |

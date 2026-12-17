@@ -27,14 +27,20 @@ class Env:
         self.config = root / "config"
         self.certs = root / "certs"
         self.secrets = root / "secrets"
+        self.cache = root / "cache"
         (self.config / "routes").mkdir(parents=True)
         self.certs.mkdir()
         self.secrets.mkdir()
 
     def settings(self, **overrides) -> Settings:
-        return Settings(
-            config_dir=self.config, certs_dir=self.certs, secrets_dir=self.secrets, **overrides
-        )
+        values = {
+            "config_dir": self.config,
+            "certs_dir": self.certs,
+            "secrets_dir": self.secrets,
+            "cache_dir": self.cache,
+            **overrides,
+        }
+        return Settings(**values)
 
     def secret(self, name: str, value: str) -> Path:
         path = self.secrets / name
@@ -68,13 +74,20 @@ class Env:
 class Running:
     client: httpx.AsyncClient
     gateway: Gateway
+    sleeps: list[float]  # les attentes entre deux tentatives, que les tests ne subissent pas
 
 
 @asynccontextmanager
 async def running(env: Env, *, watch: bool = False, secret_providers=None, **settings):
     """Démarre la gateway (lifespan compris) et fournit un client HTTP branché dessus."""
     app = create_app(env.settings(**settings), watch=watch, secret_providers=secret_providers)
+    sleeps: list[float] = []
+
+    async def no_wait(seconds: float) -> None:
+        sleeps.append(seconds)
+
     async with app.router.lifespan_context(app):
+        app.state.gateway.upstream.sleep = no_wait
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://gw.test") as client:
-            yield Running(client, app.state.gateway)
+            yield Running(client, app.state.gateway, sleeps)

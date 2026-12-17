@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from functools import cached_property
 from typing import Any
 from urllib.parse import quote
 
 from .errors import GatewayError
+from .pagination import Pagination
 
 # {nom} dans un chemin ou dans une URL amont. Le (?<!\$) laisse ${secret:X} tranquille.
 PARAM_RE = re.compile(r"(?<!\$)\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -61,6 +65,16 @@ class Route:
     definition: Mapping[str, Any] = field(repr=False, compare=False)  # JSON tel qu'écrit
     regex: re.Pattern[str] = field(repr=False, compare=False)
     auth: str | None = None  # nom du fournisseur d'authentification amont (config/auth/)
+    cache_ttl: int | None = None  # secondes ; None : pas de cache
+    cache_errors: bool = False  # mettre aussi en cache les réponses 4xx/5xx de l'amont
+    retries: int | None = None  # nouvelles tentatives ; None : valeur par défaut (méthodes sûres)
+    pagination: Pagination | None = None
+
+    @cached_property
+    def digest(self) -> str:
+        """Empreinte de la définition : toute modification de la route change la clé de cache."""
+        canonical = json.dumps(self.definition, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def segments(path: str) -> list[str]:

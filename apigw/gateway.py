@@ -17,10 +17,10 @@ from starlette.responses import JSONResponse, Response
 from . import __version__
 from .auth_inbound import InboundAuth
 from .auth_upstream import AuthError, AuthManager
-from .config import ConfigManager
-from .debug import describe_request, describe_response
+from .cache import SWEEP_EVERY_S, DiskCache, SingleFlight, make_key
+from .config import ConfigManager, Snapshot
 from .errors import GatewayError
-from .proxy import HttpClients, UpstreamRequest, UpstreamResponse, build_request, fetch, to_response
+from .proxy import HttpClients, UpstreamRequest, build_request, to_response
 from .routes import Route, clean_params
 from .secrets import (
     EnvSecrets,
@@ -31,12 +31,14 @@ from .secrets import (
     SecretResolver,
 )
 from .settings import Settings
+from .upstream import Outcome, Upstream
 from .watcher import watch_loop
 
 log = logging.getLogger("apigw.gateway")
 
 REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+MB = 1024 * 1024
 
 
 class Gateway:
@@ -53,12 +55,19 @@ class Gateway:
         self.inbound = InboundAuth()
         self.http = HttpClients(settings.certs_dir)
         self.auth = AuthManager(self.secrets, self.http)
+        self.upstream = Upstream(self.http, self.auth, max_bytes=settings.max_upstream_mb * MB)
+        self.cache = DiskCache(settings.cache_dir, settings.cache_max_mb * MB)
+        self.flights = SingleFlight()
         self._reload_lock = asyncio.Lock()
         self._watch_task: asyncio.Task[None] | None = None
+        self._sweep_task: asyncio.Task[None] | None = None
+        self._sweep_now = asyncio.Event()
 
     # ------------------------------------------------------------------------ cycle de vie
 
     async def start(self, *, watch: bool = True) -> None:
+        if await asyncio.to_thread(self.cache.prepare):
+            self._sweep_task = asyncio.create_task(self._sweep_loop(), name="cache-sweeper")
         await self.reload()
         if watch:
             self._watch_task = asyncio.create_task(
@@ -73,22 +82,59 @@ class Gateway:
             )
 
     async def stop(self) -> None:
-        if self._watch_task:
-            self._watch_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._watch_task
+        for task in (self._watch_task, self._sweep_task):
+            if task:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         await self.http.aclose()
 
     async def reload(self) -> None:
         """Recharge la configuration (un seul rechargement à la fois, hors de la boucle)."""
         async with self._reload_lock:
             try:
+                before = {route.id: route.definition for route in self.config.snapshot.routes}
                 snapshot = await asyncio.to_thread(self.config.reload)
-                self.auth.update(
-                    snapshot.auth
-                )  # sans await : aucune requête n'intervient entre deux
+                # Pas d'await entre la nouvelle table de routes et les nouveaux fournisseurs.
+                self.auth.update(snapshot.auth)
+                await self._purge_changed(before, snapshot)
             except Exception:
                 log.exception("échec du rechargement de la configuration")
+
+    async def _purge_changed(self, before: dict[str, Any], snapshot: Snapshot) -> None:
+        """Une route modifiée ou supprimée ne doit pas servir son ancien cache."""
+        if not self.cache.ready:
+            return
+        now = {route.id: route.definition for route in snapshot.routes}
+        for route_id, definition in before.items():
+            if now.get(route_id) != definition:
+                await asyncio.to_thread(self.cache.purge, route_id)
+
+    async def purge_cache(self, route_id: str | None = None) -> int:
+        """Vide le cache d'une route, ou tout le cache. Renvoie le nombre d'entrées supprimées."""
+        return await asyncio.to_thread(self.cache.purge, route_id) if self.cache.ready else 0
+
+    async def _sweep_loop(self) -> None:
+        """Nettoie le cache : au démarrage, puis chaque minute ou dès que le budget déborde."""
+        while True:
+            try:
+                result = await asyncio.to_thread(self.cache.sweep)
+                if result.expired or result.evicted:
+                    log.info(
+                        "cache nettoyé",
+                        extra={
+                            "expired": result.expired,
+                            "evicted": result.evicted,
+                            "freed_kb": result.freed // 1024,
+                            "entries": result.kept,
+                            "size_kb": result.size // 1024,
+                        },
+                    )
+            except Exception:
+                log.exception("échec du nettoyage du cache")
+            self._sweep_now.clear()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._sweep_now.wait(), SWEEP_EVERY_S)
 
     # ------------------------------------------------------------------------------ requêtes
 
@@ -160,20 +206,6 @@ class Gateway:
             raise GatewayError(404, "not_found", "Route inconnue.")
 
         fields["route"] = route.id
-        provider = None
-        if route.auth:
-            provider = self.auth.get(route.auth)
-            if (
-                provider is None
-            ):  # quelques ms après l'ajout d'un fournisseur, le temps du rechargement
-                raise GatewayError(
-                    503,
-                    "auth_unavailable",
-                    "Fournisseur d'authentification en cours de chargement : réessayez.",
-                    {"Retry-After": "1"},
-                )
-            fields["auth"] = provider.name
-
         params = clean_params(match.params)
         body = await self._read_body(request) if method in BODY_METHODS else b""
         prepared = build_request(
@@ -185,48 +217,82 @@ class Gateway:
             query=request.query_params,
             body=body,
         )
-        credential = await provider.credential() if provider else None
-        upstream = await self._call(
-            route,
-            provider.apply(prepared, credential) if provider and credential else prepared,
-            request_id,
-        )
-        if upstream.status == 401 and provider and credential and provider.refreshable:
-            # Jeton refusé (expiré, révoqué) : un seul renouvellement, une seule nouvelle tentative.
-            fresh = await provider.rejected(credential)
-            if fresh is not None:
-                fields["auth_retry"] = True
-                upstream = await self._call(route, provider.apply(prepared, fresh), request_id)
-        fields["upstream_status"] = upstream.status
+        outcome = await self._outcome(route, prepared, request_id, fields)
+        fields["upstream_status"] = outcome.response.status
         if not route.verify_ssl:
             fields["verify_ssl"] = False
-        return to_response(upstream)
+        extra = {}
+        if "cache" in fields:
+            extra["x-gateway-cache"] = fields["cache"]
+        if outcome.partial:
+            extra["x-gateway-partial"] = "true"
+        return to_response(outcome.response, extra)
 
-    async def _call(
-        self, route: Route, request: UpstreamRequest, request_id: str
-    ) -> UpstreamResponse:
-        """Un appel à l'API amont, avec les logs du mode debug de la route."""
-        if route.debug:
-            log.info(
-                "debug : appel amont",
-                extra={"request_id": request_id, "route": route.id} | describe_request(request),
-            )
-        upstream = await fetch(
-            self.http.for_route(route),
-            request,
-            timeout=route.timeout,
-            max_bytes=self.settings.max_upstream_mb * 1024 * 1024,
+    # ----------------------------------------------------------------------- cache et amont
+
+    async def _outcome(
+        self, route: Route, request: UpstreamRequest, request_id: str, fields: dict[str, Any]
+    ) -> Outcome:
+        """La réponse de l'amont, ou celle du cache. Un seul appel pour des demandes identiques
+        simultanées : les autres attendent son résultat (le cache n'est pas encore rempli)."""
+        if not route.cache_ttl or not self.cache.ready:
+            return await self.upstream.fetch(route, request, request_id, fields)
+        key = self._cache_key(route, request)
+        hit = await asyncio.to_thread(self.cache.get, route.id, key)
+        if hit is not None:
+            fields["cache"] = "hit"
+            fields["cache_age_s"] = round(hit.age)
+            return Outcome(hit.response)
+        (outcome, source), leader = await self.flights.run(
+            key, lambda: self._fill(route, request, key, request_id, fields)
         )
-        if route.debug:
-            log.info(
-                "debug : réponse amont",
-                extra={"request_id": request_id, "route": route.id}
-                | {"response": describe_response(upstream)},
+        fields["cache"] = source if leader else "shared"
+        return outcome
+
+    async def _fill(
+        self,
+        route: Route,
+        request: UpstreamRequest,
+        key: str,
+        request_id: str,
+        fields: dict[str, Any],
+    ) -> tuple[Outcome, str]:
+        """Appelle l'amont et range la réponse dans le cache si elle le mérite."""
+        again = await asyncio.to_thread(self.cache.get, route.id, key)  # rempli entre-temps ?
+        if again is not None:
+            return Outcome(again.response), "hit"
+        outcome = await self.upstream.fetch(route, request, request_id, fields)
+        if _cacheable(route, outcome):
+            assert route.cache_ttl
+            await asyncio.to_thread(
+                self.cache.put, route.id, key, outcome.response, route.cache_ttl
             )
-        return upstream
+            if self.cache.over_budget:
+                self._sweep_now.set()
+        return outcome, "miss"
+
+    def _cache_key(self, route: Route, request: UpstreamRequest) -> str:
+        """Tout ce qui rend la réponse différente : route (et sa définition), fournisseur
+        d'authentification, méthode, URL amont, corps et en-têtes envoyés. Le jeton lui-même n'y
+        entre pas : il change toutes les 30 minutes sans changer la réponse."""
+        provider = self.auth.get(route.auth) if route.auth else None
+        headers = "\n".join(
+            f"{name}:{value}"
+            for name, value in sorted(request.headers.items())
+            if name != "user-agent"
+        )
+        return make_key(
+            route.id,
+            route.digest,
+            provider.config.digest if provider else "",
+            request.method,
+            request.url,
+            request.content or b"",
+            headers,
+        )
 
     async def _read_body(self, request: Request) -> bytes:
-        limit = self.settings.max_body_mb * 1024 * 1024
+        limit = self.settings.max_body_mb * MB
         declared = request.headers.get("content-length", "")
         if declared.isdigit() and int(declared) > limit:
             raise GatewayError(413, "body_too_large", "Corps de requête trop volumineux.")
@@ -246,9 +312,10 @@ class Gateway:
         snapshot = self.config.snapshot
         degraded = sum(1 for route in snapshot.routes if self.config.missing_secrets(route))
         auth_errors = sum(1 for e in snapshot.errors if e.file.startswith("auth/"))
+        cached_routes = sum(1 for route in snapshot.routes if route.cache_ttl)
         if not self.config.available:
             status, code = "error", 503
-        elif snapshot.errors or degraded:
+        elif snapshot.errors or degraded or (cached_routes and not self.cache.ready):
             status, code = "degraded", 200
         else:
             status, code = "ok", 200
@@ -261,8 +328,20 @@ class Gateway:
                 "degraded": degraded,  # routes dont un secret manque
             },
             "auth": {"loaded": len(snapshot.auth), "errors": auth_errors},
+            "cache": {"routes": cached_routes, "ready": self.cache.ready},
         }
         return JSONResponse(body, status_code=code)
+
+
+def _cacheable(route: Route, outcome: Outcome) -> bool:
+    """Succès : oui. Erreur 4xx/5xx : seulement si la route le demande. Jamais une redirection,
+    un 401 (c'est la gateway qui est refusée) ni une réponse partielle."""
+    status = outcome.response.status
+    if outcome.partial:
+        return False
+    if 200 <= status < 300:
+        return True
+    return route.cache_errors and 400 <= status < 600 and status != 401
 
 
 def _method_not_allowed(allowed: frozenset[str]) -> GatewayError:

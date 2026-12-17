@@ -40,10 +40,13 @@ def test_invalid_file_is_refused_without_breaking_the_others(env, caplog):
 @pytest.mark.parametrize(
     ("fields", "expected"),
     [
-        ({"cache_ttl": 60}, "champ inconnu ou non supporté : cache_ttl"),
+        ({"cache_ttll": 60}, "champ inconnu ou non supporté : cache_ttll"),
         ({"methods": ["FETCH"]}, "valeur non autorisée"),
         ({"timeout": "vite"}, "type incorrect (attendu : number)"),
         ({"timeout": 0}, "/timeout"),
+        ({"timeout": 9999}, "valeur trop grande (maximum : 300)"),
+        ({"methods": []}, "liste trop courte (au moins 1 élément(s))"),
+        ({"methods": ["GET", "GET"]}, "la liste contient des doublons"),
         ({"path": "github"}, "chemin commençant par /"),
         ({"path": "/a/"}, "chemin commençant par /"),
         ({"upstream": "ftp://x"}, "URL de l'API amont"),
