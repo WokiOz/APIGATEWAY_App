@@ -1,0 +1,305 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Route de l'API gateway",
+  "description": "Un fichier = une route : config/routes/<dossier>/<nom>.json. Tout champ inconnu est refusé.",
+  "type": "object",
+  "required": [
+    "path",
+    "upstream"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string"
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 300
+    },
+    "path": {
+      "type": "string",
+      "pattern": "^/([A-Za-z0-9._~-]+|\\{[A-Za-z_][A-Za-z0-9_]*\\})(/([A-Za-z0-9._~-]+|\\{[A-Za-z_][A-Za-z0-9_]*\\}))*$",
+      "description": "chemin commençant par /, sans / final, segments littéraux ou {parametre} (ex. /github/orgs/{org}/repos)"
+    },
+    "methods": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "enum": [
+          "GET",
+          "POST",
+          "PUT",
+          "PATCH",
+          "DELETE"
+        ]
+      },
+      "default": [
+        "GET"
+      ]
+    },
+    "upstream": {
+      "type": "string",
+      "pattern": "^https?://[^\\s]+$",
+      "description": "URL de l'API amont, http(s)://… ({parametre} autorisé hors de l'hôte)"
+    },
+    "upstream_method": {
+      "enum": [
+        "GET",
+        "POST",
+        "PUT",
+        "PATCH",
+        "DELETE"
+      ]
+    },
+    "upstream_body": {
+      "description": "Corps JSON envoyé à l'amont ({parametre} autorisé dans les textes). Sans lui, le corps du client est relayé."
+    },
+    "headers": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[A-Za-z0-9-]+$",
+        "description": "nom d'en-tête HTTP invalide"
+      },
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^[^\\r\\n]*$",
+        "description": "saut de ligne interdit dans une valeur d'en-tête"
+      }
+    },
+    "forward_headers": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "pattern": "^[A-Za-z0-9-]+$",
+        "description": "nom d'en-tête HTTP invalide"
+      }
+    },
+    "forward_query": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "$ref": "#/$defs/queryName"
+      }
+    },
+    "auth": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "nom (champ `name`) d'un fournisseur défini dans config/auth/"
+    },
+    "public": {
+      "type": "boolean",
+      "default": false
+    },
+    "timeout": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 300,
+      "default": 30
+    },
+    "verify_ssl": {
+      "type": "boolean",
+      "default": true
+    },
+    "debug": {
+      "type": "boolean",
+      "default": false,
+      "description": "Logs détaillés de l'appel amont et commande curl équivalente (secrets masqués)"
+    },
+    "cache_ttl": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 604800,
+      "description": "durée de conservation de la réponse en secondes (7 jours max) ; absent : pas de cache"
+    },
+    "cache_errors": {
+      "type": "boolean",
+      "default": false,
+      "description": "met aussi en cache les réponses 4xx/5xx de l'amont (déconseillé) ; exige cache_ttl"
+    },
+    "retries": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5,
+      "description": "nouvelles tentatives sur 429/502/503/504 et connexion impossible (défaut 2 ; GET, HEAD, PUT, DELETE seulement)"
+    },
+    "pagination": {
+      "type": "object",
+      "description": "agrège toutes les pages d'une liste en une seule réponse (GET seulement)",
+      "required": [
+        "method"
+      ],
+      "properties": {
+        "method": {
+          "enum": [
+            "link_header",
+            "page_param",
+            "offset_limit",
+            "cursor"
+          ]
+        },
+        "max_pages": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000,
+          "default": 100
+        },
+        "page_size": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10000
+        },
+        "size_param": {
+          "$ref": "#/$defs/queryName"
+        },
+        "items_path": {
+          "$ref": "#/$defs/dottedPath"
+        },
+        "on_partial": {
+          "enum": [
+            "error",
+            "header"
+          ],
+          "default": "error",
+          "description": "pagination interrompue ou max_pages atteint : 502, ou données partielles avec l'en-tête X-Gateway-Partial: true"
+        },
+        "timeout": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "maximum": 600,
+          "default": 120
+        }
+      },
+      "unevaluatedProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "page_param"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "page_param": {
+                "$ref": "#/$defs/queryName"
+              },
+              "start": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1,
+                "default": 1
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "offset_limit"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "offset_param": {
+                "$ref": "#/$defs/queryName"
+              },
+              "limit_param": {
+                "$ref": "#/$defs/queryName"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "method"
+            ],
+            "properties": {
+              "method": {
+                "const": "cursor"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "items_path",
+              "next_cursor_path"
+            ],
+            "properties": {
+              "cursor_param": {
+                "$ref": "#/$defs/queryName"
+              },
+              "next_cursor_path": {
+                "$ref": "#/$defs/dottedPath"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "transform": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000,
+      "description": "expression JMESPath qui remodèle la réponse JSON avant de la renvoyer (https://jmespath.org) ; fonctions ajoutées : unique, unique_by, lower, upper, trim, replace, split, strip_prefix, strip_suffix"
+    },
+    "transform_python": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 5000,
+      "description": "court code Python : `data` en entrée, `result` en sortie ; refusé sauf si la gateway est lancée avec ALLOW_PYTHON_TRANSFORM=true ; exclusif avec transform"
+    },
+    "transform_timeout": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "maximum": 10,
+      "default": 2,
+      "description": "durée maximale, en secondes, du code transform_python"
+    },
+    "inject_data": {
+      "type": "object",
+      "description": "éléments fixes ajoutés à la liste renvoyée, après la transformation (ex. une option « Tous » en tête)",
+      "minProperties": 1,
+      "properties": {
+        "prepend": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "description": "éléments ajoutés au début de la liste"
+        },
+        "append": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 100,
+          "description": "éléments ajoutés à la fin de la liste"
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "queryName": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.$\\[\\]-]+$",
+      "maxLength": 100,
+      "description": "nom de paramètre de requête invalide"
+    },
+    "dottedPath": {
+      "type": "string",
+      "pattern": "^[^.\\s]+(\\.[^.\\s]+)*$",
+      "maxLength": 200,
+      "description": "notation pointée, ex. items ou data.next_cursor"
+    }
+  }
+}

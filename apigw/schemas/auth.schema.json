@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Fournisseur d'authentification amont",
+  "description": "Un fichier = un fournisseur : config/auth/<nom>.json. Une route le désigne avec \"auth\": \"<name>\". Tout champ inconnu est refusé.",
+  "type": "object",
+  "required": ["name", "type"],
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$",
+      "description": "nom du fournisseur : lettres, chiffres, - et _ (64 caractères max)"
+    },
+    "type": { "enum": ["bearer", "basic", "api_key", "token_exchange"] },
+    "description": { "type": "string", "maxLength": 300 }
+  },
+  "unevaluatedProperties": false,
+  "allOf": [
+    {
+      "if": { "required": ["type"], "properties": { "type": { "const": "bearer" } } },
+      "then": {
+        "required": ["token"],
+        "properties": {
+          "token": { "$ref": "#/$defs/secret" },
+          "inject": { "$ref": "#/$defs/inject" }
+        }
+      }
+    },
+    {
+      "if": { "required": ["type"], "properties": { "type": { "const": "basic" } } },
+      "then": {
+        "required": ["username", "password"],
+        "properties": {
+          "username": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200,
+            "pattern": "^[^\\r\\n]+$",
+            "description": "identifiant : texte, ou ${secret:NOM}"
+          },
+          "password": { "$ref": "#/$defs/secret" }
+        }
+      }
+    },
+    {
+      "if": { "required": ["type"], "properties": { "type": { "const": "api_key" } } },
+      "then": {
+        "required": ["key", "inject"],
+        "properties": {
+          "key": { "$ref": "#/$defs/secret" },
+          "inject": { "$ref": "#/$defs/inject" }
+        }
+      }
+    },
+    {
+      "if": { "required": ["type"], "properties": { "type": { "const": "token_exchange" } } },
+      "then": {
+        "required": ["token_request", "token_path"],
+        "properties": {
+          "token_request": { "$ref": "#/$defs/tokenRequest" },
+          "token_path": { "$ref": "#/$defs/dottedPath" },
+          "expires_in_path": { "$ref": "#/$defs/dottedPath" },
+          "default_ttl": {
+            "type": "integer",
+            "minimum": 10,
+            "maximum": 86400,
+            "default": 1800,
+            "description": "durée de vie (secondes) quand la réponse n'indique pas expires_in"
+          },
+          "inject": { "$ref": "#/$defs/inject" },
+          "debug": {
+            "type": "boolean",
+            "default": false,
+            "description": "Logs détaillés de la demande de jeton (secrets masqués)"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "secret": {
+      "type": "string",
+      "pattern": "^\\$\\{secret:[A-Za-z0-9_]{1,64}\\}$",
+      "description": "une référence ${secret:NOM} : la valeur ne s'écrit jamais dans ce fichier"
+    },
+    "dottedPath": {
+      "type": "string",
+      "pattern": "^[^.\\s]+(\\.[^.\\s]+)*$",
+      "description": "notation pointée, ex. access_token ou data.token ou items.0.value"
+    },
+    "inject": {
+      "type": "object",
+      "description": "où placer le jeton : {\"header\": \"Authorization\", \"format\": \"Bearer {token}\"} ou {\"query_param\": \"access_token\"}",
+      "additionalProperties": false,
+      "properties": {
+        "header": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9-]+$",
+          "description": "nom d'en-tête HTTP invalide"
+        },
+        "query_param": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.\\[\\]-]+$",
+          "description": "nom de paramètre de requête invalide"
+        },
+        "format": {
+          "type": "string",
+          "pattern": "^[^\\r\\n]*\\{token\\}[^\\r\\n]*$",
+          "description": "`format` doit contenir {token} (ex. \"Bearer {token}\")"
+        }
+      },
+      "oneOf": [{ "required": ["header"] }, { "required": ["query_param"] }]
+    },
+    "tokenRequest": {
+      "type": "object",
+      "required": ["url"],
+      "additionalProperties": false,
+      "description": "l'appel qui échange les identifiants contre un jeton",
+      "properties": {
+        "method": { "enum": ["GET", "POST"], "default": "POST" },
+        "url": {
+          "type": "string",
+          "pattern": "^https?://[^\\s]+$",
+          "description": "URL du service de jetons, http(s)://…"
+        },
+        "headers": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9-]+$",
+            "description": "nom d'en-tête HTTP invalide"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "pattern": "^[^\\r\\n]*$",
+            "description": "saut de ligne interdit dans une valeur d'en-tête"
+          }
+        },
+        "body": { "description": "corps JSON de la demande (exclusif avec `form`)" },
+        "form": {
+          "type": "object",
+          "description": "corps application/x-www-form-urlencoded (exclusif avec `body`)",
+          "additionalProperties": { "type": "string" }
+        },
+        "timeout": { "type": "number", "exclusiveMinimum": 0, "maximum": 120, "default": 15 },
+        "verify_ssl": { "type": "boolean", "default": true }
+      }
+    }
+  }
+}

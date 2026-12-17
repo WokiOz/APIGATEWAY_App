@@ -1,0 +1,15 @@
+{
+  "name": "aria",
+  "type": "token_exchange",
+  "description": "Aria Automation : connexion (étape 1), puis jeton envoyé à chaque appel (étape 2). Remplacez l'hôte.",
+  "token_request": {
+    "method": "POST",
+    "url": "https://aria.example/csp/gateway/am/api/login?access_token",
+    "headers": { "Content-Type": "application/json" },
+    "body": { "username": "${secret:ARIA_USER}", "password": "${secret:ARIA_PASSWORD}" }
+  },
+  "token_path": "access_token",
+  "expires_in_path": "expires_in",
+  "default_ttl": 1800,
+  "inject": { "header": "Authorization", "format": "Bearer {token}" }
+}

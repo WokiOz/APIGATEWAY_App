@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint et tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: ruff format --check .
+      - run: pytest
+      - name: Valider la configuration d'exemple
+        run: python -m apigw check config
+
+  image:
+    name: Image conteneur
+    needs: test # tests bloquants : pas d'image si un test échoue
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Construire et tester l'image (mêmes restrictions que docker-compose.yml)
+        run: |
+          docker build -t apigw:smoke .
+          docker run -d --name gw -p 18007:18007 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$PWD/config:/code/config:ro" -v "$PWD/secrets:/code/secrets:ro" \
+            -v apigw-smoke-cache:/code/cache apigw:smoke
+          for i in $(seq 1 30); do curl -fsS http://localhost:18007/health && break; sleep 1; done
+          curl -fsS http://localhost:18007/health | grep -q '"status":"ok"'
+          curl -fsS http://localhost:18007/health | grep -q '"ready":true'  # cache disque utilisable
+          docker exec gw python -m apigw.healthcheck
+          test "$(docker exec gw id -u)" = "10001"
+
+      - name: Transformation (JMESPath et Python) dans le conteneur durci
+        run: |
+          mkdir -p smoke/config/routes smoke/upstream
+          echo '[{"name":"b","parent":{"name":"T_x"}},{"name":"a","parent":null}]' > smoke/upstream/teams.json
+          echo '{"path":"/jm","upstream":"http://127.0.0.1:18999/teams.json","public":true,"transform":"[?parent].parent.name","inject_data":{"prepend":["Tous"]}}' > smoke/config/routes/jm.json
+          echo '{"path":"/py","upstream":"http://127.0.0.1:18999/teams.json","public":true,"transform_python":"result = sorted({t[\"parent\"][\"name\"] for t in data if t.get(\"parent\")})"}' > smoke/config/routes/py.json
+          python3 -m http.server 18999 --bind 127.0.0.1 --directory smoke/upstream > /dev/null 2>&1 &
+          docker run -d --name gw2 --network host -e PORT=18008 -e ALLOW_PYTHON_TRANSFORM=true \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$PWD/smoke/config:/code/config:ro" -v apigw-smoke-cache2:/code/cache apigw:smoke
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18008/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18008/health | grep -q '"status":"ok"'
+          test "$(curl -fsS http://127.0.0.1:18008/jm)" = '["Tous","T_x"]'
+          test "$(curl -fsS http://127.0.0.1:18008/py)" = '["T_x"]'  # processus isolé, utilisateur 10001, rootfs en lecture seule
+
+      - name: Logs des conteneurs (en cas d'échec)
+        if: failure()
+        run: |
+          docker logs gw || true
+          docker logs gw2 || true
+
+      - name: Connexion à ghcr.io
+        if: github.event_name == 'push'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Étiquettes de l'image
+        if: github.event_name == 'push'
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Publier sur ghcr.io
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "apigw"
+dynamic = ["version"]
+description = "API gateway légère : une route = un fichier JSON, rechargement à chaud"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "starlette>=0.40",
+    "uvicorn>=0.30",
+    "httpx>=0.27",
+    "watchfiles>=0.21",
+    "jsonschema>=4.20",
+    "jmespath>=1.0.1,<2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "respx>=0.21",
+    "ruff>=0.5",
+]
+
+[tool.setuptools.dynamic]
+version = { attr = "apigw.__version__" }
+
+[tool.setuptools.packages.find]
+include = ["apigw*"]
+
+[tool.setuptools.package-data]
+apigw = ["schemas/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

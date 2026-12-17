@@ -1,0 +1,17 @@
+{
+  "description": "Projets Aria Automation (exemple à adapter : remplacez l'hôte). Le fournisseur `aria` se connecte puis ajoute le jeton ; la route n'en sait rien. Pagination OData : $skip / $top, liste dans `content`.",
+  "path": "/aria/projects",
+  "upstream": "https://aria.example/iaas/api/projects",
+  "headers": { "Accept": "application/json" },
+  "auth": "aria",
+  "cache_ttl": 60,
+  "pagination": {
+    "method": "offset_limit",
+    "offset_param": "$skip",
+    "limit_param": "$top",
+    "page_size": 100,
+    "items_path": "content",
+    "max_pages": 50,
+    "on_partial": "error"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "description": "Quota de l'API GitHub. Route publique : sert de test de bout en bout.",
+  "path": "/github/rate-limit",
+  "upstream": "https://api.github.com/rate_limit",
+  "headers": { "Accept": "application/vnd.github+json" },
+  "public": true
+}

@@ -1,0 +1,18 @@
+{
+  "description": "Tous les dépôts d'une organisation GitHub : les pages sont suivies automatiquement (en-tête Link) et rendues en un seul tableau JSON. Gardés 5 minutes.",
+  "path": "/github/orgs/{org}/repos",
+  "upstream": "https://api.github.com/orgs/{org}/repos",
+  "headers": {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28"
+  },
+  "auth": "github",
+  "forward_query": ["type"],
+  "cache_ttl": 300,
+  "pagination": {
+    "method": "link_header",
+    "page_size": 100,
+    "max_pages": 20,
+    "on_partial": "error"
+  }
+}
