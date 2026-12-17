@@ -1,0 +1,22 @@
+# Configuration de l'API gateway
+
+Ce dossier est prêt à devenir **son propre dépôt Git** (par exemple `APIGATEWAY_Routes`) :
+toute modification passe par une pull request relue, puis est déployée sans redémarrage.
+
+```
+config/
+└── routes/        une route = un fichier JSON (sous-dossiers libres, ex. routes/github/…)
+```
+
+Le nom du fichier (sans `.json`) est l'identifiant de la route : `routes/github/rate-limit.json`
+devient `github/rate-limit` dans les logs.
+
+Les fichiers cachés (commençant par un point) sont ignorés. Un fichier invalide est refusé avec
+une erreur dans les logs, sans toucher aux autres routes ; s'il était déjà chargé, sa dernière
+version valide reste en service.
+
+Valider ce dossier avant de le pousser :
+
+```bash
+python -m apigw check config
+```

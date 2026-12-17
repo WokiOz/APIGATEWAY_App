@@ -1,0 +1,30 @@
+# Démarrage :  docker compose up -d        (ou :  podman-compose up -d)
+# Première fois depuis les sources :  docker compose up -d --build
+services:
+  apigw:
+    image: ghcr.io/wokioz/apigateway_app:${APIGW_IMAGE_TAG:-latest}
+    build: .
+    container_name: apigw
+    restart: unless-stopped
+    ports:
+      - "${PORT:-18007}:${PORT:-18007}"
+    environment:
+      PORT: ${PORT:-18007}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      WATCH_POLLING: ${WATCH_POLLING:-false}
+    volumes:
+      - ./config:/code/config:ro   # routes (dépôt de routes), rechargées à chaud
+      - ./certs:/code/certs:ro     # CA d'entreprise (.crt, .pem, .cer), lues au démarrage
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "python", "-m", "apigw.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

@@ -1,0 +1,59 @@
+"""Outils de test : un environnement de dossiers temporaires et une gateway en mémoire."""
+
+import json
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from pathlib import Path
+
+import httpx
+
+from apigw.app import create_app
+from apigw.gateway import Gateway
+from apigw.settings import Settings
+
+
+class Env:
+    """Dossiers d'une instance de test : config/routes, certs."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.config = root / "config"
+        self.certs = root / "certs"
+        (self.config / "routes").mkdir(parents=True)
+        self.certs.mkdir()
+
+    def settings(self, **overrides) -> Settings:
+        return Settings(config_dir=self.config, certs_dir=self.certs, **overrides)
+
+    def raw(self, rel: str, text: str) -> Path:
+        path = self.config / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def route(self, name: str, **fields) -> Path:
+        """Écrit routes/<name>.json. Une valeur None retire le champ. Publique par défaut."""
+        doc = {
+            "path": f"/{name}",
+            "upstream": f"https://up.test/{name}",
+            "public": True,
+            **fields,
+        }
+        doc = {key: value for key, value in doc.items() if value is not None}
+        return self.raw(f"routes/{name}.json", json.dumps(doc))
+
+
+@dataclass
+class Running:
+    client: httpx.AsyncClient
+    gateway: Gateway
+
+
+@asynccontextmanager
+async def running(env: Env, *, watch: bool = False, **settings):
+    """Démarre la gateway (lifespan compris) et fournit un client HTTP branché dessus."""
+    app = create_app(env.settings(**settings), watch=watch)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://gw.test") as client:
+            yield Running(client, app.state.gateway)
