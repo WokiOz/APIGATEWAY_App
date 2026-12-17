@@ -23,6 +23,7 @@ from .routes import (
     substitute,
     substitute_deep,
 )
+from .secrets import SecretError, SecretResolver
 
 log = logging.getLogger("apigw.proxy")
 
@@ -115,14 +116,19 @@ class UpstreamResponse:
 def build_request(
     route: Route,
     params: dict[str, str],
+    secrets: SecretResolver,
     *,
     method: str,
     headers: Headers,
     query: QueryParams,
     body: bytes,
 ) -> UpstreamRequest:
-    """Construit l'appel amont. Les paramètres ont déjà été validés par `clean_params`."""
-    url = httpx.URL(substitute(route.upstream, params, encode=True))
+    """Construit l'appel amont. Les paramètres ont déjà été validés par `clean_params`.
+
+    Ordre voulu : d'abord les {paramètres}, puis les ${secret:…}. Une valeur de paramètre ne peut
+    pas contenir `$`, `{` ni `}` : un client ne peut donc pas déclencher la lecture d'un secret.
+    """
+    url = httpx.URL(secrets.resolve(substitute(route.upstream, params, encode=True), encode=True))
     extra = [(k, v) for k, v in query.multi_items() if k in route.forward_query]
     if extra:
         url = url.copy_merge_params(extra)
@@ -133,11 +139,14 @@ def build_request(
     if not out.get("user-agent"):
         out["user-agent"] = f"apigw/{__version__}"
     for name, value in route.headers.items():  # les en-têtes de la route l'emportent
-        out[name.lower()] = substitute(value, params)
+        resolved = secrets.resolve(substitute(value, params))
+        if any(char in resolved for char in "\r\n\x00"):
+            raise SecretError(f"en-tête {name}", "valeur avec saut de ligne (secret mal formé ?)")
+        out[name.lower()] = resolved
 
     content: bytes | None = None
     if route.upstream_body is not None:
-        payload = substitute_deep(route.upstream_body, params)
+        payload = secrets.resolve(substitute_deep(route.upstream_body, params))
         content = json.dumps(payload, ensure_ascii=False).encode()
         if "content-type" not in {name.lower() for name in route.headers}:
             out["content-type"] = "application/json"

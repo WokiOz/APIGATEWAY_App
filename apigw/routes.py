@@ -19,14 +19,9 @@ SAFE_VALUE = re.compile(r"[A-Za-z0-9._~@+:,=-]{1,200}")
 # En-têtes du client transmis à l'amont par défaut (liste blanche).
 DEFAULT_FORWARD_HEADERS = frozenset({"accept", "content-type", "user-agent", "accept-language"})
 
-# En-têtes qu'aucune route ne peut transmettre ni définir : identité du client, protocole.
-NEVER_FORWARD_HEADERS = frozenset(
+# En-têtes gérés par le protocole HTTP : aucune route ne peut les définir.
+PROTOCOL_HEADERS = frozenset(
     {
-        "authorization",
-        "proxy-authorization",
-        "x-api-key",
-        "x-admin-key",
-        "cookie",
         "host",
         "content-length",
         "transfer-encoding",
@@ -36,6 +31,12 @@ NEVER_FORWARD_HEADERS = frozenset(
         "trailer",
         "upgrade",
     }
+)
+
+# En-têtes du client qu'aucune route ne peut transmettre : son identité ne passe jamais à l'amont.
+# (Une route peut en revanche définir ses propres `Authorization` ou `X-API-Key`, avec un secret.)
+NEVER_FORWARD_HEADERS = PROTOCOL_HEADERS | frozenset(
+    {"authorization", "proxy-authorization", "x-api-key", "x-admin-key", "cookie"}
 )
 
 
@@ -54,7 +55,9 @@ class Route:
     public: bool
     timeout: float
     verify_ssl: bool
+    debug: bool
     description: str
+    secrets: frozenset[str]  # noms des secrets référencés (jamais leurs valeurs)
     definition: Mapping[str, Any] = field(repr=False, compare=False)  # JSON tel qu'écrit
     regex: re.Pattern[str] = field(repr=False, compare=False)
 

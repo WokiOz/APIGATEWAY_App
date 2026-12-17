@@ -9,7 +9,7 @@ Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Aut
 - Les secrets ne sont jamais dans le dépôt ni dans les logs.
 
 > **État d'avancement** — livraison par lots, un commit par lot (voir la fin de ce document).
-> Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI.
+> Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets.
 
 ## Démarrage rapide
 
@@ -48,7 +48,10 @@ Créez `config/routes/github/org-repos.json` (le nom du fichier est l'identifian
   "description": "Dépôts d'une organisation",
   "path": "/github/orgs/{org}/repos",
   "upstream": "https://api.github.com/orgs/{org}/repos",
-  "headers": { "Accept": "application/vnd.github+json" },
+  "headers": {
+    "Accept": "application/vnd.github+json",
+    "Authorization": "Bearer ${secret:GITHUB_TOKEN}"
+  },
   "forward_query": ["type"],
   "timeout": 30
 }
@@ -61,15 +64,16 @@ sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une r
 | Champ | Défaut | Rôle |
 |---|---|---|
 | `path` *(requis)* | | Chemin exposé. `{param}` = un segment. `/health` et `/_admin/*` sont réservés. |
-| `upstream` *(requis)* | | URL amont. `{param}` est encodé dans l'URL, jamais dans l'hôte. |
+| `upstream` *(requis)* | | URL amont. `{param}` et `${secret:NOM}` sont encodés dans l'URL, jamais dans l'hôte. |
 | `methods` | `["GET"]` | Méthodes exposées : GET, POST, PUT, PATCH, DELETE. |
 | `upstream_method` | méthode reçue | Ex. exposer un GET qui fait un POST en amont. |
-| `upstream_body` | corps du client | Corps JSON fixe envoyé à l'amont (`{param}` possible dans les textes). |
-| `headers` | `{}` | En-têtes ajoutés vers l'amont ; ils l'emportent sur ceux du client. |
+| `upstream_body` | corps du client | Corps JSON fixe envoyé à l'amont (`{param}` et `${secret:NOM}` possibles dans les textes). |
+| `headers` | `{}` | En-têtes ajoutés vers l'amont ; ils l'emportent sur ceux du client. `${secret:NOM}` possible. |
 | `forward_headers` | `[]` | En-têtes du client autorisés en plus de `Accept`, `Content-Type`, `User-Agent`, `Accept-Language`. |
 | `forward_query` | `[]` | Paramètres de requête du client autorisés à passer (aucun par défaut). |
 | `public` | `false` | `true` : route ouverte, sans clé. |
 | `timeout` | `30` | Secondes, pour chaque appel amont. |
+| `debug` | `false` | Logs détaillés de l'appel amont et commande `curl` équivalente, secrets masqués. |
 | `verify_ssl` | `true` | `false` désactive la vérification TLS (avertissement dans les logs). |
 | `description` | | Texte libre. |
 
@@ -87,6 +91,55 @@ tout champ inconnu est refusé, pour qu'une faute de frappe ne passe jamais inap
 - **Erreurs** : JSON `{"error", "message", "request_id"}`. Un 401 de l'amont devient un 502
   (c'est la gateway qui est refusée, pas le client) ; timeout → 504 ; amont injoignable → 502.
 - **Pas d'énumération** : sans clé valide, une route inconnue répond 401 comme une route protégée.
+
+## Secrets
+
+Une route ne contient jamais de valeur secrète : seulement `${secret:NOM}` (`NOM` : lettres,
+chiffres, `_`, 64 caractères max). La valeur est lue **au moment de l'appel**, dans cet ordre :
+
+1. le fichier `SECRETS_DIR/NOM` (dossier monté en lecture seule, `./secrets` avec le compose) ;
+2. sinon la variable d'environnement `APIGW_SECRET_NOM`.
+
+```bash
+mkdir -p secrets
+printf '%s' 'ghp_votre_token' > secrets/GITHUB_TOKEN     # un retour à la ligne final est ignoré
+sudo chown 10001 secrets/* && chmod 400 secrets/*        # lisible par l'utilisateur du conteneur
+```
+
+Avec Podman rootless : `podman unshare chown 10001:10001 secrets/*`.
+
+- **Rotation à chaud** : le fichier est relu à chaque utilisation, la requête suivante utilise la
+  nouvelle valeur. Pas de redémarrage, pas de cache à purger.
+- **Secret introuvable** (ou fichier vide, illisible) : la route se charge quand même, une erreur
+  claire est écrite dans les logs (route, nom du secret, endroits cherchés), et chaque appel
+  répond `500 misconfigured` avec un `request_id` — sans dire quel secret manque. Ajouter le
+  secret suffit à réparer la route. `/health` passe en `degraded` tant qu'un secret manque.
+- **Jamais en clair** : un en-tête `Authorization`, `X-API-Key`, `Cookie`, un paramètre d'URL
+  `api_key`/`token`… ou un champ `password`/`secret` du corps écrit en clair fait refuser le
+  fichier, avec l'indication de la correction. Une référence mal écrite (`${secret:mon-nom}`)
+  est refusée plutôt qu'envoyée telle quelle à l'amont.
+- **Jamais affiché** : toute valeur lue est enregistrée dans un masque qui la remplace par `***`
+  dans tous les logs (exceptions et mode debug compris). Un client ne peut pas non plus
+  déclencher la lecture d'un secret : les valeurs de paramètres de chemin n'acceptent ni `$`, ni `{`.
+- **Coffre-fort** : les sources sont des objets à deux méthodes (`get`, `describe`, voir
+  `apigw/secrets.py`). Pour Vault ou Azure Key Vault, écrivez une classe et passez-la à
+  `create_app(secret_providers=[FileSecrets(...), EnvSecrets(), MonCoffre()])`.
+- Des secrets passés en variables d'environnement avec Docker : ajoutez `APIGW_SECRET_NOM`
+  sous `environment:` (ou un `env_file:`) du compose.
+
+### Mode debug
+
+`"debug": true` dans une route écrit dans les logs l'appel envoyé à l'amont (URL, en-têtes, corps),
+un résumé de la réponse (le début du corps seulement si l'amont répond en erreur) et la commande
+`curl` équivalente :
+
+```
+curl -X POST 'https://api.example/orgs/acme?api_key=***' -H 'authorization: ***' --data-raw '{"password":"***"}'
+```
+
+Les valeurs sont masquées deux fois : par le nom (`Authorization`, `password`, `token`… toujours
+remplacés) et par la valeur (tout secret connu). Rien de tout cela n'est jamais renvoyé au
+client. Les logs de debug sont de niveau `INFO` : ils exigent `LOG_LEVEL` ≤ `INFO`.
 
 ## Rechargement à chaud
 
@@ -112,6 +165,8 @@ surveillé.
 | `PORT` | `18007` | Port d'écoute. |
 | `HOST` | `127.0.0.1` (`0.0.0.0` dans l'image) | Adresse d'écoute. |
 | `CONFIG_DIR` | `./config` (`/code/config`) | Dossier de configuration (contient `routes/`). |
+| `SECRETS_DIR` | `./secrets` (`/code/secrets`) | Dossier des secrets : un fichier par secret. |
+| `APIGW_SECRET_<NOM>` | | Valeur du secret `NOM` si aucun fichier `SECRETS_DIR/NOM` n'existe. |
 | `CERTS_DIR` | `./certs` (`/code/certs`) | CA d'entreprise ajoutées aux certificats système (`.crt`, `.pem`, `.cer`). |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 | `WATCH_POLLING` | `false` | Surveillance par scrutation (montages sans événements). |
@@ -145,6 +200,8 @@ apigw/            le code (≈ 10 modules courts)
   config.py         chargement, validation, rechargement à chaud
   routes.py         route, correspondance des chemins, paramètres sûrs
   proxy.py          appel amont, liste blanche d'en-têtes, TLS d'entreprise
+  secrets.py        ${secret:NOM} : fournisseurs (fichier, variable), résolveur, masque
+  debug.py          mode debug : appel amont et curl masqués
   auth_inbound.py   contrôle des appels entrants
   watcher.py        surveillance des dossiers
   logs.py settings.py errors.py
@@ -159,7 +216,7 @@ Dockerfile  docker-compose.yml  .env.example
 
 ```bash
 pip install -e ".[dev]"
-pytest              # ≈ 90 tests, quelques secondes
+pytest              # ≈ 140 tests, quelques secondes
 ruff check . && ruff format --check .
 ```
 
@@ -168,7 +225,7 @@ ruff check . && ruff format --check .
 | Lot | Contenu | État |
 |---|---|---|
 | 1 | Socle : routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI | ✅ |
-| 2 | Secrets `${secret:NOM}` (fichier ou variable d'environnement) | à venir |
+| 2 | Secrets `${secret:NOM}` (fichier ou variable d'environnement), mode debug | ✅ |
 | 3 | Authentification amont, dont l'auth en 2 étapes | à venir |
 | 4 | Cache, pagination, retries | à venir |
 | 5 | Transformation des données | à venir |

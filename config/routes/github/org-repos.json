@@ -1,0 +1,11 @@
+{
+  "description": "Dépôts d'une organisation GitHub (première page ; la pagination automatique arrive au Lot 4).",
+  "path": "/github/orgs/{org}/repos",
+  "upstream": "https://api.github.com/orgs/{org}/repos?per_page=100",
+  "headers": {
+    "Accept": "application/vnd.github+json",
+    "Authorization": "Bearer ${secret:GITHUB_TOKEN}",
+    "X-GitHub-Api-Version": "2022-11-28"
+  },
+  "forward_query": ["type"]
+}

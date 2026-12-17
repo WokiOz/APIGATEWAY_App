@@ -30,12 +30,14 @@ from jsonschema.exceptions import ValidationError
 from .routes import (
     NEVER_FORWARD_HEADERS,
     PARAM_RE,
+    PROTOCOL_HEADERS,
     Route,
     RouteTable,
     compile_path,
     path_shape,
     segments,
 )
+from .secrets import SecretResolver, references, secret_errors
 
 log = logging.getLogger("apigw.config")
 
@@ -129,7 +131,7 @@ def build_route(doc: dict[str, Any], rel_file: str) -> Route:
     upstream = doc["upstream"]
     parts = urlsplit(upstream)
     if "{" in parts.netloc or "}" in parts.netloc:
-        raise ConfigError("l'hôte de `upstream` ne peut pas contenir de paramètre")
+        raise ConfigError("l'hôte de `upstream` ne peut contenir ni paramètre ni secret")
     if not parts.hostname:
         raise ConfigError("`upstream` : hôte manquant")
     if parts.username or parts.password:
@@ -143,8 +145,11 @@ def build_route(doc: dict[str, Any], rel_file: str) -> Route:
         if name.lower() in NEVER_FORWARD_HEADERS:
             raise ConfigError(f"forward_headers : '{name}' n'est jamais transmis à l'amont")
     for name in headers:
-        if name.lower() in NEVER_FORWARD_HEADERS - {"authorization"}:
+        if name.lower() in PROTOCOL_HEADERS:
             raise ConfigError(f"headers : '{name}' ne peut pas être défini par une route")
+    problems = secret_errors(doc)
+    if problems:
+        raise ConfigError("; ".join(problems))
 
     verify_ssl = doc.get("verify_ssl", True)
     if not verify_ssl:
@@ -169,7 +174,9 @@ def build_route(doc: dict[str, Any], rel_file: str) -> Route:
         public=doc.get("public", False),
         timeout=float(doc.get("timeout", 30)),
         verify_ssl=verify_ssl,
+        debug=doc.get("debug", False),
         description=doc.get("description", ""),
+        secrets=references([upstream, headers, doc.get("upstream_body")]),
         definition=doc,
         regex=regex,
     )
@@ -204,13 +211,15 @@ def _json_files(base: Path) -> Iterator[tuple[str, Path]]:
 class ConfigManager:
     """Détient la configuration courante (``snapshot``) et sait la recharger."""
 
-    def __init__(self, config_dir: Path) -> None:
+    def __init__(self, config_dir: Path, secrets: SecretResolver | None = None) -> None:
         self.config_dir = config_dir
+        self.secrets = secrets
         self.available = False  # le dossier routes/ existe et se lit
         self.snapshot = Snapshot(RouteTable())
         self._valid: dict[str, tuple[str, Route]] = {}  # fichier -> (empreinte, route valide)
         self._invalid: dict[str, tuple[str, str]] = {}  # fichier -> (empreinte, message)
         self._conflicts_logged: frozenset[LoadError] = frozenset()
+        self._missing_logged: set[tuple[str, str]] = set()
         self._loaded_once = False
 
     def reload(self) -> Snapshot:
@@ -250,6 +259,7 @@ class ConfigManager:
                 log.error("route refusée", extra={"file": conflict.file, "error": conflict.message})
             self._conflicts_logged = frozenset(conflicts)
 
+        self._check_secrets(routes)
         changed = bool(added or updated or removed)
         if changed or errors != self.snapshot.errors or not self._loaded_once:
             self.snapshot = Snapshot(routes, errors, time.time())
@@ -266,6 +276,24 @@ class ConfigManager:
             )
         self._loaded_once = True
         return self.snapshot
+
+    def missing_secrets(self, route: Route) -> list[str]:
+        """Secrets référencés par la route mais introuvables en ce moment."""
+        if self.secrets is None:
+            return []
+        return sorted(name for name in route.secrets if not self.secrets.has(name))
+
+    def _check_secrets(self, routes: RouteTable) -> None:
+        """Signale (une fois) les routes dont un secret manque : elles se chargent quand même,
+        et répondent 500 tant que le secret n'existe pas ; l'ajouter suffit à les réparer."""
+        missing = {(r.id, name) for r in routes for name in self.missing_secrets(r)}
+        for route_id, name in sorted(missing - self._missing_logged):
+            where = [p.describe(name) for p in self.secrets.providers] if self.secrets else []
+            log.error(
+                "secret introuvable pour une route",
+                extra={"route": route_id, "secret": name, "searched": where},
+            )
+        self._missing_logged = missing
 
     def _load_file(self, rel: str, path: Path, added: list[str], updated: list[str]) -> None:
         try:

@@ -16,7 +16,7 @@ async def test_health_ok(env):
     assert response.json() == {
         "status": "ok",
         "version": __version__,
-        "routes": {"loaded": 1, "errors": 0},
+        "routes": {"loaded": 1, "errors": 0, "degraded": 0},
     }
 
 
@@ -27,7 +27,7 @@ async def test_health_degraded_when_a_file_is_refused_but_still_200(env):
         response = await gw.client.get("/health")
     assert response.status_code == 200
     assert response.json()["status"] == "degraded"
-    assert response.json()["routes"] == {"loaded": 1, "errors": 1}
+    assert response.json()["routes"] == {"loaded": 1, "errors": 1, "degraded": 0}
 
 
 async def test_health_is_503_without_a_routes_directory(env):

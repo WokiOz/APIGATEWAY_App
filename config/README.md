@@ -15,6 +15,10 @@ Les fichiers cachés (commençant par un point) sont ignorés. Un fichier invali
 une erreur dans les logs, sans toucher aux autres routes ; s'il était déjà chargé, sa dernière
 version valide reste en service.
 
+Les routes ne contiennent **jamais** de valeur secrète, seulement des références
+`${secret:NOM}` (voir « Secrets » dans le README du code). Un en-tête `Authorization`,
+`X-API-Key`… écrit en clair est refusé au chargement.
+
 Valider ce dossier avant de le pousser :
 
 ```bash

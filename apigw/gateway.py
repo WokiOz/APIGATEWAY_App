@@ -8,6 +8,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Sequence
 from typing import Any
 
 from starlette.requests import Request
@@ -16,9 +17,18 @@ from starlette.responses import JSONResponse, Response
 from . import __version__
 from .auth_inbound import InboundAuth
 from .config import ConfigManager
+from .debug import describe_request, describe_response
 from .errors import GatewayError
 from .proxy import HttpClients, build_request, fetch, to_response
 from .routes import clean_params
+from .secrets import (
+    EnvSecrets,
+    FileSecrets,
+    SecretError,
+    SecretNotFound,
+    SecretProvider,
+    SecretResolver,
+)
 from .settings import Settings
 from .watcher import watch_loop
 
@@ -29,9 +39,16 @@ BODY_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
 class Gateway:
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self, settings: Settings, secret_providers: Sequence[SecretProvider] | None = None
+    ) -> None:
         self.settings = settings
-        self.config = ConfigManager(settings.config_dir)
+        self.secrets = SecretResolver(
+            secret_providers
+            if secret_providers is not None
+            else [FileSecrets(settings.secrets_dir), EnvSecrets()]
+        )
+        self.config = ConfigManager(settings.config_dir, self.secrets)
         self.inbound = InboundAuth()
         self.http: HttpClients | None = None
         self._reload_lock = asyncio.Lock()
@@ -77,10 +94,28 @@ class Gateway:
         request_id = _request_id(request)
         fields: dict[str, Any] = {}
         try:
-            response = await self._dispatch(request, fields)
+            response = await self._dispatch(request, fields, request_id)
         except GatewayError as exc:
             response = exc.response(request_id)
             fields["error"] = exc.code
+        except SecretError as exc:
+            # Le client n'apprend rien : ni quel secret, ni où on le cherche. Les logs, si.
+            extra: dict[str, Any] = {
+                "request_id": request_id,
+                "route": fields.get("route"),
+                "secret": exc.name,
+                "reason": exc.reason,
+            }
+            if isinstance(exc, SecretNotFound):
+                extra["searched"] = exc.searched
+            log.error("secret inutilisable pour cette requête", extra=extra)
+            response = GatewayError(
+                500,
+                "misconfigured",
+                "Route mal configurée : une valeur secrète est indisponible. "
+                "Transmettez le request_id à l'administrateur.",
+            ).response(request_id)
+            fields["error"] = "misconfigured"
         except Exception:
             log.exception("erreur interne", extra={"request_id": request_id})
             response = GatewayError(500, "internal_error", "Erreur interne.").response(request_id)
@@ -99,7 +134,9 @@ class Gateway:
         )
         return response
 
-    async def _dispatch(self, request: Request, fields: dict[str, Any]) -> Response:
+    async def _dispatch(
+        self, request: Request, fields: dict[str, Any], request_id: str
+    ) -> Response:
         method = "GET" if request.method == "HEAD" else request.method
         # scope["path"] est le chemin décodé tel que reçu ; request.url.path, lui, passe par
         # urlsplit qui supprime silencieusement les sauts de ligne.
@@ -123,11 +160,18 @@ class Gateway:
         upstream_request = build_request(
             route,
             params,
+            self.secrets,
             method=method,
             headers=request.headers,
             query=request.query_params,
             body=body,
         )
+        if route.debug:
+            log.info(
+                "debug : appel amont",
+                extra={"request_id": request_id, "route": route.id}
+                | describe_request(upstream_request),
+            )
         assert self.http is not None  # défini par start()
         upstream = await fetch(
             self.http.for_route(route),
@@ -135,6 +179,12 @@ class Gateway:
             timeout=route.timeout,
             max_bytes=self.settings.max_upstream_mb * 1024 * 1024,
         )
+        if route.debug:
+            log.info(
+                "debug : réponse amont",
+                extra={"request_id": request_id, "route": route.id}
+                | {"response": describe_response(upstream)},
+            )
         fields["upstream_status"] = upstream.status
         if not route.verify_ssl:
             fields["verify_ssl"] = False
@@ -159,16 +209,21 @@ class Gateway:
     def health(self) -> JSONResponse:
         """Compteurs seulement : l'endpoint est public (sonde du conteneur)."""
         snapshot = self.config.snapshot
+        degraded = sum(1 for route in snapshot.routes if self.config.missing_secrets(route))
         if not self.config.available:
             status, code = "error", 503
-        elif snapshot.errors:
+        elif snapshot.errors or degraded:
             status, code = "degraded", 200
         else:
             status, code = "ok", 200
         body = {
             "status": status,
             "version": __version__,
-            "routes": {"loaded": len(snapshot.routes), "errors": len(snapshot.errors)},
+            "routes": {
+                "loaded": len(snapshot.routes),
+                "errors": len(snapshot.errors),
+                "degraded": degraded,  # routes dont un secret manque
+            },
         }
         return JSONResponse(body, status_code=code)
 

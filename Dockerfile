@@ -11,12 +11,13 @@ ENV PYTHONUNBUFFERED=1 \
     HOST=0.0.0.0 \
     PORT=18007 \
     CONFIG_DIR=/code/config \
-    CERTS_DIR=/code/certs
+    CERTS_DIR=/code/certs \
+    SECRETS_DIR=/code/secrets
 COPY --from=build /install /usr/local
 # Utilisateur sans privilèges : les dossiers montés (config, certs…) sont en lecture seule.
 RUN groupadd --system --gid 10001 apigw \
  && useradd --system --uid 10001 --gid 10001 --no-create-home --shell /usr/sbin/nologin apigw \
- && mkdir -p /code/config /code/certs \
+ && mkdir -p /code/config /code/certs /code/secrets \
  && chown -R apigw:apigw /code
 WORKDIR /code
 USER 10001:10001

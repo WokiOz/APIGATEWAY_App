@@ -44,6 +44,7 @@ class Settings:
     port: int = 18007
     config_dir: Path = Path("config")
     certs_dir: Path = Path("certs")
+    secrets_dir: Path = Path("secrets")
     log_level: str = "INFO"
     # Rechargement à chaud : délai de regroupement des événements, et rescan de sécurité
     # (utile si le disque ne remonte pas les événements : NFS, certains montages).
@@ -65,6 +66,7 @@ class Settings:
             port=_int(env, "PORT", cls.port, 1, 65535),
             config_dir=Path(env.get("CONFIG_DIR", "").strip() or cls.config_dir),
             certs_dir=Path(env.get("CERTS_DIR", "").strip() or cls.certs_dir),
+            secrets_dir=Path(env.get("SECRETS_DIR", "").strip() or cls.secrets_dir),
             log_level=level,
             watch_polling=_bool(env, "WATCH_POLLING", cls.watch_polling),
             reload_debounce_ms=_int(env, "RELOAD_DEBOUNCE_MS", cls.reload_debounce_ms, 50, 10_000),

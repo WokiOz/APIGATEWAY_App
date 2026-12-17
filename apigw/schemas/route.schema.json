@@ -61,6 +61,11 @@
     },
     "public": { "type": "boolean", "default": false },
     "timeout": { "type": "number", "exclusiveMinimum": 0, "maximum": 300, "default": 30 },
-    "verify_ssl": { "type": "boolean", "default": true }
+    "verify_ssl": { "type": "boolean", "default": true },
+    "debug": {
+      "type": "boolean",
+      "default": false,
+      "description": "Logs détaillés de l'appel amont et commande curl équivalente (secrets masqués)"
+    }
   }
 }

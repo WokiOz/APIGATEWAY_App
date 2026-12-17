@@ -45,7 +45,7 @@ jobs:
           docker build -t apigw:smoke .
           docker run -d --name gw -p 18007:18007 \
             --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
-            -v "$PWD/config:/code/config:ro" apigw:smoke
+            -v "$PWD/config:/code/config:ro" -v "$PWD/secrets:/code/secrets:ro" apigw:smoke
           for i in $(seq 1 30); do curl -fsS http://localhost:18007/health && break; sleep 1; done
           curl -fsS http://localhost:18007/health | grep -q '"status":"ok"'
           docker exec gw python -m apigw.healthcheck

@@ -19,11 +19,20 @@ class Env:
         self.root = root
         self.config = root / "config"
         self.certs = root / "certs"
+        self.secrets = root / "secrets"
         (self.config / "routes").mkdir(parents=True)
         self.certs.mkdir()
+        self.secrets.mkdir()
 
     def settings(self, **overrides) -> Settings:
-        return Settings(config_dir=self.config, certs_dir=self.certs, **overrides)
+        return Settings(
+            config_dir=self.config, certs_dir=self.certs, secrets_dir=self.secrets, **overrides
+        )
+
+    def secret(self, name: str, value: str) -> Path:
+        path = self.secrets / name
+        path.write_text(value, encoding="utf-8")
+        return path
 
     def raw(self, rel: str, text: str) -> Path:
         path = self.config / rel
@@ -50,9 +59,9 @@ class Running:
 
 
 @asynccontextmanager
-async def running(env: Env, *, watch: bool = False, **settings):
+async def running(env: Env, *, watch: bool = False, secret_providers=None, **settings):
     """Démarre la gateway (lifespan compris) et fournit un client HTTP branché dessus."""
-    app = create_app(env.settings(**settings), watch=watch)
+    app = create_app(env.settings(**settings), watch=watch, secret_providers=secret_providers)
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://gw.test") as client:
