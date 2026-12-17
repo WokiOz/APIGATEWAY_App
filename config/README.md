@@ -42,6 +42,30 @@ Trois champs facultatifs d'une route, expliqués dans le README du code :
 
 Exemples : `routes/github/org-repos.json` (en-tête `Link`) et `routes/aria/projects.json` (`$skip`/`$top`).
 
+## Transformer la réponse
+
+Trois champs facultatifs, expliqués dans « Transformation des données » du README du code :
+
+```json
+{
+  "transform": "[?parent && starts_with(parent.name, 'T_')].parent | unique_by(@, &slug) | sort_by(@, &name)[*].{name: name, value: slug}",
+  "inject_data": { "prepend": [{ "name": "Tous", "value": "" }] }
+}
+```
+
+- `transform` : une expression [JMESPath](https://jmespath.org/tutorial.html) qui filtre, renomme,
+  dédoublonne et restructure le JSON (`unique`, `unique_by`, `lower`, `upper`, `trim`,
+  `strip_prefix`, `strip_suffix`, `replace` et `split` s'ajoutent aux fonctions de JMESPath).
+- `inject_data` : des éléments fixes ajoutés au résultat, `prepend` (début) ou `append` (fin).
+- `transform_python` : un court code Python (`data` en entrée, `result` en sortie), **refusé tant
+  que la gateway n'est pas lancée avec `ALLOW_PYTHON_TRANSFORM=true`**. Préférez `transform`.
+
+Une transformation qui échoue (réponse qui n'est pas du JSON, résultat `null`…) renvoie une
+**502 `transform_failed`**, jamais les données brutes. Le cache garde la réponse brute : modifier
+la transformation prend effet tout de suite, sans vider le cache.
+
+Exemple : `routes/github/org-teams.json`.
+
 Valider ce dossier avant de le pousser :
 
 ```bash

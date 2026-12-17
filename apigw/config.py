@@ -29,7 +29,7 @@ from .secrets import SecretResolver
 log = logging.getLogger("apigw.config")
 
 MAX_CONFIG_BYTES = 256 * 1024
-PARSERS: dict[str, Callable[[bytes, str], Route | AuthConfig]] = {
+PARSERS: dict[str, Callable[..., Route | AuthConfig]] = {
     "routes": parse_route,
     "auth": parse_auth,
 }
@@ -73,9 +73,16 @@ def _label(item: Route | AuthConfig) -> str:
 class ConfigManager:
     """Détient la configuration courante (``snapshot``) et sait la recharger."""
 
-    def __init__(self, config_dir: Path, secrets: SecretResolver | None = None) -> None:
+    def __init__(
+        self,
+        config_dir: Path,
+        secrets: SecretResolver | None = None,
+        *,
+        allow_python: bool = False,
+    ) -> None:
         self.config_dir = config_dir
         self.secrets = secrets
+        self.allow_python = allow_python  # `transform_python` accepté dans les routes ?
         self.available = False  # le dossier routes/ existe et se lit
         self.snapshot = Snapshot(RouteTable())
         # fichier -> (empreinte, objet valide) / (empreinte, message d'erreur)
@@ -197,7 +204,7 @@ class ConfigManager:
         try:
             if len(raw) > MAX_CONFIG_BYTES:
                 raise ConfigError(f"fichier trop volumineux (max {MAX_CONFIG_BYTES // 1024} Ko)")
-            item = PARSERS[_kind(rel)](raw, rel)
+            item = PARSERS[_kind(rel)](raw, rel, allow_python=self.allow_python)
         except ConfigError as exc:
             self._reject(rel, str(exc), hash_of=digest)
             return

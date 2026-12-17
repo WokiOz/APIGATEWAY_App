@@ -53,9 +53,26 @@ jobs:
           docker exec gw python -m apigw.healthcheck
           test "$(docker exec gw id -u)" = "10001"
 
-      - name: Logs du conteneur (en cas d'échec)
+      - name: Transformation (JMESPath et Python) dans le conteneur durci
+        run: |
+          mkdir -p smoke/config/routes smoke/upstream
+          echo '[{"name":"b","parent":{"name":"T_x"}},{"name":"a","parent":null}]' > smoke/upstream/teams.json
+          echo '{"path":"/jm","upstream":"http://127.0.0.1:18999/teams.json","public":true,"transform":"[?parent].parent.name","inject_data":{"prepend":["Tous"]}}' > smoke/config/routes/jm.json
+          echo '{"path":"/py","upstream":"http://127.0.0.1:18999/teams.json","public":true,"transform_python":"result = sorted({t[\"parent\"][\"name\"] for t in data if t.get(\"parent\")})"}' > smoke/config/routes/py.json
+          python3 -m http.server 18999 --bind 127.0.0.1 --directory smoke/upstream > /dev/null 2>&1 &
+          docker run -d --name gw2 --network host -e PORT=18008 -e ALLOW_PYTHON_TRANSFORM=true \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$PWD/smoke/config:/code/config:ro" -v apigw-smoke-cache2:/code/cache apigw:smoke
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18008/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18008/health | grep -q '"status":"ok"'
+          test "$(curl -fsS http://127.0.0.1:18008/jm)" = '["Tous","T_x"]'
+          test "$(curl -fsS http://127.0.0.1:18008/py)" = '["T_x"]'  # processus isolé, utilisateur 10001, rootfs en lecture seule
+
+      - name: Logs des conteneurs (en cas d'échec)
         if: failure()
-        run: docker logs gw
+        run: |
+          docker logs gw || true
+          docker logs gw2 || true
 
       - name: Connexion à ghcr.io
         if: github.event_name == 'push'

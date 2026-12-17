@@ -37,9 +37,15 @@ def run() -> int:
 
 def check(config_dir: Path) -> int:
     """Valide un dossier de configuration (utilisé par la CI du dépôt de routes)."""
+    try:
+        # Même réglage que le serveur : `transform_python` n'est valide que s'il l'autorise.
+        allow_python = Settings.from_env().allow_python_transform
+    except SettingsError as exc:
+        print(f"Configuration invalide : {exc}", file=sys.stderr)
+        return 2
     logging.disable(logging.CRITICAL)  # on affiche les erreurs nous-mêmes
     try:
-        manager = ConfigManager(config_dir)
+        manager = ConfigManager(config_dir, allow_python=allow_python)
         snapshot = manager.reload()
     finally:
         logging.disable(logging.NOTSET)

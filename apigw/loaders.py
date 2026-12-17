@@ -27,6 +27,7 @@ from .routes import (
 )
 from .schema import schema_errors, summarize
 from .secrets import references, secret_errors
+from .transform import InvalidTransform, Transform
 
 log = logging.getLogger("apigw.config")
 
@@ -86,7 +87,7 @@ def _warn_transport(parts: SplitResult, verify_ssl: bool, where: dict[str, str])
 # ---------------------------------------------------------------------------------------- routes
 
 
-def build_route(doc: dict[str, Any], rel_file: str) -> Route:
+def build_route(doc: dict[str, Any], rel_file: str, *, allow_python: bool = False) -> Route:
     """Contrôles que le JSON Schema ne sait pas exprimer, puis construction de l'objet Route."""
     route_id = rel_file.removeprefix("routes/").removesuffix(".json")
     path = doc["path"]
@@ -119,6 +120,10 @@ def build_route(doc: dict[str, Any], rel_file: str) -> Route:
     verify_ssl = doc.get("verify_ssl", True)
     _warn_transport(parts, verify_ssl, {"route": route_id, "file": rel_file})
     _check_reliability(doc)
+    try:
+        transform = Transform.from_doc(doc, allow_python=allow_python)
+    except InvalidTransform as exc:
+        raise ConfigError(str(exc)) from None
 
     return Route(
         id=route_id,
@@ -144,6 +149,7 @@ def build_route(doc: dict[str, Any], rel_file: str) -> Route:
         cache_errors=doc.get("cache_errors", False),
         retries=doc.get("retries"),
         pagination=Pagination.from_doc(doc["pagination"]) if "pagination" in doc else None,
+        transform=transform,
     )
 
 
@@ -165,8 +171,8 @@ def _check_reliability(doc: dict[str, Any]) -> None:
         raise ConfigError("`pagination` : seulement pour une requête GET")
 
 
-def parse_route(raw: bytes, rel_file: str) -> Route:
-    return build_route(_validated("route", raw), rel_file)
+def parse_route(raw: bytes, rel_file: str, *, allow_python: bool = False) -> Route:
+    return build_route(_validated("route", raw), rel_file, allow_python=allow_python)
 
 
 # ---------------------------------------------------------------------------- fournisseurs d'auth
@@ -242,5 +248,6 @@ def build_auth(doc: dict[str, Any], rel_file: str, digest: str) -> AuthConfig:
     )
 
 
-def parse_auth(raw: bytes, rel_file: str) -> AuthConfig:
+def parse_auth(raw: bytes, rel_file: str, *, allow_python: bool = False) -> AuthConfig:
+    # `allow_python` : interface commune des analyseurs, sans objet pour un fournisseur d'auth.
     return build_auth(_validated("auth", raw), rel_file, hashlib.sha256(raw).hexdigest())

@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 from .errors import GatewayError
 from .pagination import Pagination
+from .transform import Transform
 
 # {nom} dans un chemin ou dans une URL amont. Le (?<!\$) laisse ${secret:X} tranquille.
 PARAM_RE = re.compile(r"(?<!\$)\{([A-Za-z_][A-Za-z0-9_]*)\}")
@@ -44,6 +45,13 @@ NEVER_FORWARD_HEADERS = PROTOCOL_HEADERS | frozenset(
 )
 
 
+# Champs d'une route qui n'agissent qu'une fois la réponse de l'amont reçue (ou qui ne servent
+# qu'à la lire) : les modifier ne change pas ce qu'on demande à l'amont.
+AFTER_FETCH_FIELDS = frozenset(
+    {"transform", "transform_python", "transform_timeout", "inject_data", "description", "$schema"}
+)
+
+
 @dataclass(frozen=True)
 class Route:
     id: str  # chemin du fichier sous routes/, sans .json (ex. "github/repos")
@@ -69,12 +77,28 @@ class Route:
     cache_errors: bool = False  # mettre aussi en cache les réponses 4xx/5xx de l'amont
     retries: int | None = None  # nouvelles tentatives ; None : valeur par défaut (méthodes sûres)
     pagination: Pagination | None = None
+    transform: Transform | None = None  # remodelage de la réponse JSON avant de la renvoyer
 
     @cached_property
     def digest(self) -> str:
-        """Empreinte de la définition : toute modification de la route change la clé de cache."""
-        canonical = json.dumps(self.definition, sort_keys=True, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode()).hexdigest()
+        """Empreinte de toute la définition de la route."""
+        return _fingerprint(self.definition)
+
+    @cached_property
+    def upstream_definition(self) -> dict[str, Any]:
+        """La définition sans ce qui n'agit qu'après l'appel (transformation, description)."""
+        return {k: v for k, v in self.definition.items() if k not in AFTER_FETCH_FIELDS}
+
+    @cached_property
+    def fetch_digest(self) -> str:
+        """Empreinte de ce qui détermine la réponse de l'amont : sert de clé de cache. Le cache
+        garde la réponse brute ; changer ``transform`` ne la vide donc pas."""
+        return _fingerprint(self.upstream_definition)
+
+
+def _fingerprint(definition: Mapping[str, Any]) -> str:
+    canonical = json.dumps(definition, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def segments(path: str) -> list[str]:

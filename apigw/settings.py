@@ -56,6 +56,9 @@ class Settings:
     max_body_mb: int = 5  # corps envoyé par le client (POST/PUT/PATCH)
     max_upstream_mb: int = 50  # réponse de l'API amont
     cache_max_mb: int = 500  # taille totale du cache disque
+    # Transformation par du code Python (`transform_python`) : désactivée par défaut
+    allow_python_transform: bool = False
+    python_transform_mb: int = 512  # mémoire maximale du processus qui exécute ce code
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -77,4 +80,8 @@ class Settings:
             max_body_mb=_int(env, "MAX_BODY_MB", cls.max_body_mb, 1, 100),
             max_upstream_mb=_int(env, "MAX_UPSTREAM_MB", cls.max_upstream_mb, 1, 1_000),
             cache_max_mb=_int(env, "CACHE_MAX_MB", cls.cache_max_mb, 1, 1_000_000),
+            allow_python_transform=_bool(env, "ALLOW_PYTHON_TRANSFORM", cls.allow_python_transform),
+            python_transform_mb=_int(
+                env, "PYTHON_TRANSFORM_MB", cls.python_transform_mb, 64, 16_384
+            ),
         )

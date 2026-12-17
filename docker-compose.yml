@@ -13,6 +13,8 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       WATCH_POLLING: ${WATCH_POLLING:-false}
       CACHE_MAX_MB: ${CACHE_MAX_MB:-500}
+      ALLOW_PYTHON_TRANSFORM: ${ALLOW_PYTHON_TRANSFORM:-false}
+      PYTHON_TRANSFORM_MB: ${PYTHON_TRANSFORM_MB:-512}
     # Secrets passés en variables : ajoutez APIGW_SECRET_<NOM> sous `environment:`
     # ou un `env_file:` (le fichier prime sur la variable quand les deux existent).
     volumes:

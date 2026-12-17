@@ -11,6 +11,7 @@ import uuid
 from collections.abc import Sequence
 from typing import Any
 
+import httpx
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 
@@ -20,8 +21,9 @@ from .auth_upstream import AuthError, AuthManager
 from .cache import SWEEP_EVERY_S, DiskCache, SingleFlight, make_key
 from .config import ConfigManager, Snapshot
 from .errors import GatewayError
-from .proxy import HttpClients, UpstreamRequest, build_request, to_response
+from .proxy import HttpClients, UpstreamRequest, UpstreamResponse, build_request, to_response
 from .routes import Route, clean_params
+from .sandbox import PythonRunner
 from .secrets import (
     EnvSecrets,
     FileSecrets,
@@ -31,6 +33,7 @@ from .secrets import (
     SecretResolver,
 )
 from .settings import Settings
+from .transform import TransformError, reshape
 from .upstream import Outcome, Upstream
 from .watcher import watch_loop
 
@@ -51,13 +54,20 @@ class Gateway:
             if secret_providers is not None
             else [FileSecrets(settings.secrets_dir), EnvSecrets()]
         )
-        self.config = ConfigManager(settings.config_dir, self.secrets)
+        self.config = ConfigManager(
+            settings.config_dir, self.secrets, allow_python=settings.allow_python_transform
+        )
         self.inbound = InboundAuth()
         self.http = HttpClients(settings.certs_dir)
         self.auth = AuthManager(self.secrets, self.http)
         self.upstream = Upstream(self.http, self.auth, max_bytes=settings.max_upstream_mb * MB)
         self.cache = DiskCache(settings.cache_dir, settings.cache_max_mb * MB)
         self.flights = SingleFlight()
+        self.python = (
+            PythonRunner(memory_mb=settings.python_transform_mb)
+            if settings.allow_python_transform
+            else None
+        )
         self._reload_lock = asyncio.Lock()
         self._watch_task: asyncio.Task[None] | None = None
         self._sweep_task: asyncio.Task[None] | None = None
@@ -88,12 +98,16 @@ class Gateway:
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
         await self.http.aclose()
+        if self.python:
+            await self.python.aclose()
 
     async def reload(self) -> None:
         """Recharge la configuration (un seul rechargement à la fois, hors de la boucle)."""
         async with self._reload_lock:
             try:
-                before = {route.id: route.definition for route in self.config.snapshot.routes}
+                before = {
+                    route.id: route.upstream_definition for route in self.config.snapshot.routes
+                }
                 snapshot = await asyncio.to_thread(self.config.reload)
                 # Pas d'await entre la nouvelle table de routes et les nouveaux fournisseurs.
                 self.auth.update(snapshot.auth)
@@ -102,10 +116,11 @@ class Gateway:
                 log.exception("échec du rechargement de la configuration")
 
     async def _purge_changed(self, before: dict[str, Any], snapshot: Snapshot) -> None:
-        """Une route modifiée ou supprimée ne doit pas servir son ancien cache."""
+        """Une route modifiée ou supprimée ne doit pas servir son ancien cache. Seul ce qui change
+        l'appel à l'amont compte : modifier la transformation garde le cache (il est brut)."""
         if not self.cache.ready:
             return
-        now = {route.id: route.definition for route in snapshot.routes}
+        now = {route.id: route.upstream_definition for route in snapshot.routes}
         for route_id, definition in before.items():
             if now.get(route_id) != definition:
                 await asyncio.to_thread(self.cache.purge, route_id)
@@ -226,7 +241,37 @@ class Gateway:
             extra["x-gateway-cache"] = fields["cache"]
         if outcome.partial:
             extra["x-gateway-partial"] = "true"
-        return to_response(outcome.response, extra)
+        response = outcome.response
+        if route.transform and 200 <= response.status < 300:
+            response = await self._reshape(route, response, request_id, fields)
+        return to_response(response, extra)
+
+    async def _reshape(
+        self, route: Route, response: UpstreamResponse, request_id: str, fields: dict[str, Any]
+    ) -> UpstreamResponse:
+        """Applique la transformation de la route (même code pour l'amont et le cache). Une
+        erreur de l'amont (non 2xx) n'est jamais transformée : elle est relayée telle quelle."""
+        assert route.transform
+        started = time.perf_counter()
+        try:
+            body = await reshape(
+                route.transform,
+                response.body,
+                runner=self.python,
+                max_bytes=self.settings.max_upstream_mb * MB,
+            )
+        except TransformError as exc:
+            fields["transform"] = "failed"
+            fields["transform_reason"] = exc.reason
+            log.warning(
+                "transformation en échec",
+                extra={"request_id": request_id, "route": route.id, "reason": exc.reason},
+            )
+            raise
+        fields["transform"] = "ok"
+        fields["transform_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        headers = httpx.Headers({"content-type": "application/json"})
+        return UpstreamResponse(response.status, headers, body)
 
     # ----------------------------------------------------------------------- cache et amont
 
@@ -283,7 +328,7 @@ class Gateway:
         )
         return make_key(
             route.id,
-            route.digest,
+            route.fetch_digest,
             provider.config.digest if provider else "",
             request.method,
             request.url,

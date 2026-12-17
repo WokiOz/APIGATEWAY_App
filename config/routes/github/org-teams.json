@@ -1,0 +1,21 @@
+{
+  "description": "Menu des équipes parentes d'une organisation GitHub (nom commençant par T_) : une liste dédoublonnée [{name, value}] avec l'option « Tous » en tête. La réponse de GitHub est gardée 5 minutes ; la transformation est refaite à chaque appel.",
+  "path": "/github/orgs/{org}/teams",
+  "upstream": "https://api.github.com/orgs/{org}/teams",
+  "headers": {
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28"
+  },
+  "auth": "github",
+  "cache_ttl": 300,
+  "pagination": {
+    "method": "link_header",
+    "page_size": 100,
+    "max_pages": 20,
+    "on_partial": "error"
+  },
+  "transform": "[?parent && starts_with(parent.name, 'T_')].parent | unique_by(@, &slug) | sort_by(@, &name)[*].{name: name, value: slug}",
+  "inject_data": {
+    "prepend": [{ "name": "Tous", "value": "" }]
+  }
+}

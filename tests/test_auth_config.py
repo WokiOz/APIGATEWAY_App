@@ -224,7 +224,7 @@ def test_missing_provider_secrets_are_reported_once_and_degrade_the_route(env, c
 
 
 def test_an_unexpected_error_in_one_file_cannot_block_the_others(env, monkeypatch, caplog):
-    def explode(raw, rel):
+    def explode(raw, rel, **options):
         raise RuntimeError("boom: valeur-sensible-123")
 
     env.route("ok")

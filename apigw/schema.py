@@ -56,6 +56,8 @@ LIMITS = {
     "minItems": "liste trop courte (au moins {limit} élément(s))",
     "maxItems": "liste trop longue (au plus {limit} élément(s))",
     "uniqueItems": "la liste contient des doublons",
+    "minProperties": "objet trop court (au moins {limit} champ(s))",
+    "maxProperties": "objet trop long (au plus {limit} champ(s))",
     "const": "valeur non autorisée (attendu : {limit})",
 }
 

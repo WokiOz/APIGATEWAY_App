@@ -3,7 +3,7 @@
 Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Automation, Rundeck…).
 **Une route = un fichier JSON** : ajouter ou modifier une route ne demande ni code ni redémarrage.
 
-- Python 3.12+, 5 dépendances : Starlette, uvicorn, httpx, watchfiles, jsonschema. Pas de base de données.
+- Python 3.12+, 6 dépendances : Starlette, uvicorn, httpx, watchfiles, jsonschema, jmespath. Pas de base de données.
 - Code (ce dépôt) et configuration (`config/`, destinée à son propre dépôt Git) sont séparés.
 - Sécurisé par défaut : toute route exige une authentification, sauf `"public": true`.
 - Les secrets ne sont jamais dans le dépôt ni dans les logs.
@@ -11,7 +11,8 @@ Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Aut
 > **État d'avancement** — livraison par lots, un commit par lot (voir la fin de ce document).
 > Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets,
 > authentification amont (dont l'auth en 2 étapes), cache disque, pagination automatique,
-> nouvelles tentatives et surveillance des limites de débit.
+> nouvelles tentatives, surveillance des limites de débit et transformation des réponses
+> (JMESPath, `inject_data`, Python facultatif).
 
 ## Démarrage rapide
 
@@ -82,6 +83,10 @@ sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une r
 | `cache_errors` | `false` | Garde aussi les erreurs 4xx/5xx (jamais le 401). Demande `cache_ttl`. |
 | `retries` | `2` | Nouvelles tentatives sur 429/502/503/504 et connexion impossible (0 à 5), voir « Fiabilité ». |
 | `pagination` | aucune | Suit toutes les pages d'une liste et rend un seul tableau, voir « Pagination ». |
+| `transform` | aucune | Expression JMESPath qui remodèle la réponse JSON, voir « Transformation des données ». |
+| `inject_data` | aucune | Éléments fixes ajoutés à la liste : `{"prepend": [...], "append": [...]}`. |
+| `transform_python` | aucune | Court code Python à la place de `transform` (désactivé par défaut). |
+| `transform_timeout` | `2` | Secondes accordées au code `transform_python` (0,1 à 10). |
 | `debug` | `false` | Logs détaillés de l'appel amont et commande `curl` équivalente, secrets masqués. |
 | `verify_ssl` | `true` | `false` désactive la vérification TLS (avertissement dans les logs). |
 | `description` | | Texte libre. |
@@ -360,6 +365,132 @@ reste **10 % du quota ou moins**, la gateway écrit un avertissement (`limite de
 ou `atteinte` à 0) avec la route, le quota, ce qui reste et l'heure de remise à zéro. Au plus un
 par minute et par route. Ces en-têtes ne sont pas relayés au client.
 
+## Transformation des données
+
+Une route peut **remodeler la réponse JSON** avant de la renvoyer : filtrer, renommer,
+dédoublonner, restructurer. Cas réel : à partir des équipes d'une organisation GitHub, fabriquer
+un menu `[{"name", "value"}]` dédoublonné d'après les équipes **parentes** dont le nom commence
+par `T_`, avec une option « Tous » en tête (`config/routes/github/org-teams.json`) :
+
+```json
+{
+  "path": "/github/orgs/{org}/teams",
+  "upstream": "https://api.github.com/orgs/{org}/teams",
+  "auth": "github",
+  "cache_ttl": 300,
+  "pagination": { "method": "link_header", "page_size": 100 },
+  "transform": "[?parent && starts_with(parent.name, 'T_')].parent | unique_by(@, &slug) | sort_by(@, &name)[*].{name: name, value: slug}",
+  "inject_data": { "prepend": [{ "name": "Tous", "value": "" }] }
+}
+```
+
+```json
+[{"name":"Tous","value":""},{"name":"T_Infra","value":"t-infra"},{"name":"T_Plateforme","value":"t-plateforme"}]
+```
+
+| Champ | Rôle |
+|---|---|
+| `transform` | Une expression [JMESPath](https://jmespath.org/tutorial.html) : purement déclarative, **aucun code n'est exécuté**. À privilégier. |
+| `transform_python` | Un court code Python, pour ce que JMESPath exprime mal. **Désactivé par défaut** (voir plus bas). |
+| `inject_data` | Éléments fixes ajoutés au résultat : `prepend` (au début), `append` (à la fin). Ils ne passent pas par la transformation. |
+
+`transform` et `transform_python` s'excluent. L'ordre est toujours : transformation, puis
+`inject_data` (qui exige une **liste**).
+
+### JMESPath en dix lignes
+
+| Besoin | Expression |
+|---|---|
+| un champ, un sous-champ | `name`, `parent.name` |
+| un champ de chaque élément | `[*].name` (ou `[].name`) |
+| filtrer | `[?active && starts_with(name, 'T_')]` |
+| nouvel objet, renommer | `[*].{name: name, value: slug}` |
+| enchaîner | `[?active] \| sort_by(@, &name) \| [*].name` |
+| compter, premier, tranche | `length(@)`, `[0]`, `[:10]` |
+| valeur par défaut | `not_null(description, 'sans description')` |
+
+Fonctions de JMESPath : `abs avg ceil contains ends_with floor join keys length map max max_by
+merge min min_by not_null reverse sort sort_by starts_with sum to_array to_number to_string type
+values`. La gateway en ajoute neuf :
+
+| Fonction | Rôle | Exemple |
+|---|---|---|
+| `unique(tableau)` | retire les doublons, garde l'ordre | `unique([3,1,3])` → `[3,1]` |
+| `unique_by(tableau, &expr)` | un seul élément par valeur de `expr` | `unique_by(@, &slug)` |
+| `lower(t)` `upper(t)` `trim(t)` | casse, espaces autour | `[*].lower(name)` |
+| `strip_prefix(t, p)` `strip_suffix(t, s)` | retire un préfixe ou un suffixe (s'il est là) | `strip_prefix(name, 'T_')` |
+| `replace(t, ancien, nouveau)` | remplace toutes les occurrences | `replace(name, '_', ' ')` |
+| `split(t, séparateur)` | découpe en tableau | `split(path, '/')` |
+
+Pour essayer une expression : `python -c "import jmespath, json; print(jmespath.search('[*].name', json.load(open('reponse.json'))))"`.
+Les données de l'entreprise n'ont rien à faire sur un site en ligne.
+
+### Quand ça ne marche pas
+
+- **Au chargement** : expression incomplète, fonction inconnue, mauvais nombre d'arguments,
+  `${secret:…}` dans un de ces champs (une réponse ne contient jamais de secret), `transform` +
+  `transform_python` ensemble : la route est refusée avec la colonne de l'erreur (jamais le texte
+  de l'expression), et sa version précédente reste en service.
+- **À l'exécution** : réponse vide ou qui n'est pas du JSON, fonction appelée sur le mauvais
+  type, résultat `null` (le chemin ne correspond plus à la réponse : l'amont a changé ?),
+  `inject_data` sur autre chose qu'une liste, résultat plus gros que `MAX_UPSTREAM_MB` →
+  **502 `transform_failed`** avec la raison, **jamais les données brutes avec un 200**. Un `[]`
+  est un résultat valide ; `null` est une erreur.
+- Le message d'erreur et les logs ne citent **aucune valeur** de la réponse : un type, un nom de
+  fonction, une ligne de code. Le log `transformation en échec` porte `route` et `reason` ; la
+  ligne de la requête porte `transform` (`ok` ou `failed`) et `transform_ms`.
+- Une **erreur de l'amont** (statut hors 2xx) est relayée telle quelle, sans transformation.
+- Avec `pagination`, la transformation s'applique à la liste complète, une fois les pages réunies.
+
+### Cache
+
+Le cache garde la réponse **brute** de l'amont ; la transformation est refaite à chaque requête,
+par le même code pour une réponse fraîche et une réponse en cache. Conséquence : modifier
+`transform`, `inject_data` ou `description` ne vide pas le cache et agit tout de suite ;
+modifier ce qui change l'appel à l'amont (URL, en-têtes, pagination…) le vide, comme avant.
+La transformation d'une réponse de plusieurs Mo coûte quelques millisecondes.
+
+### `transform_python` (désactivé par défaut)
+
+Pour une logique que JMESPath exprime mal. Il faut l'autoriser sur la gateway
+(`ALLOW_PYTHON_TRANSFORM=true`) ; sans cela, une route qui l'utilise est **refusée au chargement**.
+La validation du dépôt de config (`python -m apigw check`) doit avoir la même variable.
+
+```json
+{
+  "transform_python": "parents = [t['parent']['name'] for t in data if t.get('parent')]\nresult = sorted({n for n in parents if n.startswith('T_')})",
+  "transform_timeout": 2
+}
+```
+
+**Le contrat** : le JSON de la réponse est dans `data` ; le code doit définir `result` (du JSON,
+pas `None`). Disponible : `len sorted sum min max any all enumerate zip range map filter reversed
+list dict set frozenset tuple str int float bool abs round isinstance divmod`, les exceptions
+`Exception ValueError KeyError IndexError TypeError ZeroDivisionError`, les méthodes usuelles des
+chaînes, listes, dictionnaires et ensembles, les f-strings, compréhensions, `def`, `lambda`,
+`try`/`except`, et trois aides pour les expressions régulières : `re_sub(motif, remplacement,
+texte)`, `re_search(motif, texte)` (→ `[texte trouvé, groupe 1, …]` ou `None`) et
+`re_findall(motif, texte)`. L'ordre des éléments d'un `set` n'a pas de sens : utilisez `sorted`.
+
+**Refusé au chargement, avec un message qui donne la ligne** : `import`, `class`, `with`, `global`,
+`async`, `yield`, `match`, les décorateurs, tout nom contenant `__`, tout nom qui n'est pas défini
+par le code ou fourni (`open`, `eval`, `exec`, `getattr`, `type`, `print`, `os`… et les fautes de
+frappe), et les méthodes hors liste (`format`, `gi_frame`…).
+
+**Comment il s'exécute** : un processus Python séparé par exécution, lancé **sans aucune variable
+d'environnement** (donc sans secret), dans un dossier vide, sans `site-packages`. Au bout de
+`transform_timeout` secondes tout son groupe de processus est tué. Limites système : mémoire
+(`PYTHON_TRANSFORM_MB`, 512 par défaut), temps CPU, aucune écriture de fichier, aucun nouveau
+processus. 4 exécutions simultanées au plus ; la sortie est bornée par `MAX_UPSTREAM_MB`. Les
+erreurs disent le nom de l'exception et la ligne (`le code a levé KeyError à la ligne 2`),
+jamais la valeur.
+
+> **À savoir avant de l'activer.** Aucun bac à sable Python n'est une frontière de sécurité
+> contre un auteur de route malveillant : celui-ci est une protection contre l'erreur et la
+> curiosité, en plus de la revue (pull request) du dépôt de configuration. N'activez
+> `ALLOW_PYTHON_TRANSFORM` que si ceux qui écrivent les routes sont de confiance. Linux
+> seulement (limites système `resource`) ; une exécution coûte une trentaine de millisecondes.
+
 ## Rechargement à chaud
 
 La gateway surveille `CONFIG_DIR` (`routes/` et `auth/`) : un fichier ajouté, modifié ou supprimé est pris en compte
@@ -400,6 +531,8 @@ surveillé.
 | `MAX_UPSTREAM_MB` | `50` | Taille max d'une réponse amont (toutes pages d'une pagination comprises). |
 | `CACHE_DIR` | `./cache` (`/code/cache`) | Dossier du cache disque (en écriture). |
 | `CACHE_MAX_MB` | `500` | Taille totale du cache disque. |
+| `ALLOW_PYTHON_TRANSFORM` | `false` | Autorise `transform_python` dans les routes (voir « Transformation des données »). |
+| `PYTHON_TRANSFORM_MB` | `512` | Mémoire maximale du processus qui exécute un `transform_python` (64 à 16384). |
 
 `.env.example` les liste toutes. Les variables d'environnement standard `HTTPS_PROXY` / `NO_PROXY`
 sont respectées pour les appels vers l'amont.
@@ -417,7 +550,8 @@ Une ligne JSON par événement sur la sortie standard. Chaque requête produit u
 Selon le cas s'ajoutent `auth` (fournisseur utilisé), `auth_retry: true` (l'appel a été rejoué
 après un 401), `error` (code de l'erreur renvoyée), `auth_reason` (pourquoi le jeton n'a pas pu
 être obtenu), `cache` (`hit`, `miss`, `shared`) et `cache_age_s`, `pages` (pagination), `partial`
-(pourquoi une pagination a été interrompue) et `retries` (nouvelles tentatives faites).
+(pourquoi une pagination a été interrompue), `retries` (nouvelles tentatives faites),
+`transform` (`ok` ou `failed`), `transform_ms` et `transform_reason` (pourquoi elle a échoué).
 
 La query string n'est jamais loggée. Tout secret connu de la gateway est masqué (`***`) dans
 tous les champs de tous les logs, exceptions comprises.
@@ -425,7 +559,7 @@ tous les champs de tous les logs, exceptions comprises.
 ## Structure du dépôt
 
 ```
-apigw/            le code (≈ 15 modules courts)
+apigw/            le code (≈ 20 modules courts)
   app.py            assemblage Starlette, lifespan
   gateway.py        le chemin d'une requête : route → contrôle d'accès → jeton → amont → réponse
   config.py         rechargement à chaud (routes/ et auth/), assemblage routes ↔ fournisseurs
@@ -439,6 +573,9 @@ apigw/            le code (≈ 15 modules courts)
   pagination.py     les quatre méthodes de pagination, agrégation, interruption
   ratelimit.py      avertissement quand le quota amont s'épuise
   dotted.py         notation pointée sur du JSON
+  transform.py      JMESPath, inject_data, un seul chemin pour l'amont, le cache et les fichiers
+  sandbox.py        lance transform_python dans un processus isolé (délai, mémoire, sortie bornés)
+  sandbox_child.py  le code du processus isolé : liste blanche, builtins réduits, limites système
   secrets.py        ${secret:NOM} : fournisseurs (fichier, variable), résolveur, masque
   debug.py          mode debug : appel amont et curl masqués
   auth_inbound.py   contrôle des appels entrants
@@ -455,7 +592,7 @@ Dockerfile  docker-compose.yml  .env.example
 
 ```bash
 pip install -e ".[dev]"
-pytest              # ≈ 500 tests, quelques secondes
+pytest              # ≈ 825 tests, une quinzaine de secondes
 ruff check . && ruff format --check .
 ```
 
@@ -467,7 +604,7 @@ ruff check . && ruff format --check .
 | 2 | Secrets `${secret:NOM}` (fichier ou variable d'environnement), mode debug | ✅ |
 | 3 | Authentification amont : `bearer`, `basic`, `api_key`, `token_exchange` (2 étapes) | ✅ |
 | 4 | Cache disque, pagination, retries, limites de débit amont | ✅ |
-| 5 | Transformation des données | à venir |
+| 5 | Transformation : JMESPath, `inject_data`, Python facultatif et isolé | ✅ |
 | 6 | Fichiers JSON déposés (`local_file`) | à venir |
 | 7 | Clés clients, administration | à venir |
 | 8 | Déploiement Ansible, guides, sécurité | à venir |
