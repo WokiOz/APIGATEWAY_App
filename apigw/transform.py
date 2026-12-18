@@ -251,9 +251,15 @@ class Transform:
 # -------------------------------------------------------------------------------- l'exécution
 
 
+def strict_loads(body: bytes | str) -> Any:
+    """``json.loads`` sans NaN ni Infinity (ce n'est pas du JSON). Lève ValueError (dont
+    JSONDecodeError) ou RecursionError : à l'appelant de les dire à sa façon."""
+    return json.loads(body, parse_constant=_no_constant)
+
+
 def parse_json(body: bytes) -> Any:
     try:
-        return json.loads(body, parse_constant=_no_constant)
+        return strict_loads(body)
     except RecursionError:
         raise TransformError("la réponse JSON est trop imbriquée") from None
     except ValueError:  # JSON invalide, encodage illisible, entier démesuré, NaN

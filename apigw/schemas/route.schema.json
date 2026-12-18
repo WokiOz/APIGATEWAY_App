@@ -4,8 +4,7 @@
   "description": "Un fichier = une route : config/routes/<dossier>/<nom>.json. Tout champ inconnu est refusé.",
   "type": "object",
   "required": [
-    "path",
-    "upstream"
+    "path"
   ],
   "additionalProperties": false,
   "properties": {
@@ -42,6 +41,18 @@
       "type": "string",
       "pattern": "^https?://[^\\s]+$",
       "description": "URL de l'API amont, http(s)://… ({parametre} autorisé hors de l'hôte)"
+    },
+    "local_file": {
+      "type": "string",
+      "maxLength": 300,
+      "pattern": "^[A-Za-z0-9._~{}-]+(/[A-Za-z0-9._~{}-]+)*$",
+      "description": "fichier JSON déposé sous FILES_DIR, sans / au début ({parametre} autorisé, ex. rundeck/{project}/export.json) ; remplace `upstream`"
+    },
+    "schema": {
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^schemas/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*\\.json$",
+      "description": "JSON Schema (dans config/schemas/) que doit respecter le fichier déposé ; seulement avec `local_file`"
     },
     "upstream_method": {
       "enum": [
@@ -301,5 +312,22 @@
       "maxLength": 200,
       "description": "notation pointée, ex. items ou data.next_cursor"
     }
-  }
+  },
+  "allOf": [
+    {
+      "description": "une route a `upstream` (API amont) ou `local_file` (fichier déposé), l'un ou l'autre",
+      "oneOf": [
+        {
+          "required": [
+            "upstream"
+          ]
+        },
+        {
+          "required": [
+            "local_file"
+          ]
+        }
+      ]
+    }
+  ]
 }

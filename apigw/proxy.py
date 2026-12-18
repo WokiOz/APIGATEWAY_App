@@ -140,6 +140,7 @@ def build_request(
     Ordre voulu : d'abord les {paramètres}, puis les ${secret:…}. Une valeur de paramètre ne peut
     pas contenir `$`, `{` ni `}` : un client ne peut donc pas déclencher la lecture d'un secret.
     """
+    assert route.upstream is not None  # une route `local_file` ne passe jamais ici
     url = httpx.URL(secrets.resolve(substitute(route.upstream, params, encode=True), encode=True))
     extra = [(k, v) for k, v in query.multi_items() if k in route.forward_query]
     if extra:

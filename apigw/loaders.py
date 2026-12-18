@@ -1,4 +1,5 @@
-"""Un fichier de configuration -> un objet validé : ``Route`` (routes/) ou ``AuthConfig`` (auth/).
+"""Un fichier de configuration -> un objet validé : ``Route`` (routes/), ``AuthConfig`` (auth/)
+ou ``FileSchema`` (schemas/).
 
 Deux niveaux de contrôle : le JSON Schema (forme du fichier, aussi utilisé par les éditeurs et la
 CI du dépôt de config), puis les règles qu'un schéma ne sait pas exprimer (hôte sans secret,
@@ -25,7 +26,7 @@ from .routes import (
     compile_path,
     segments,
 )
-from .schema import schema_errors, summarize
+from .schema import FileSchema, SchemaProblem, compile_schema, schema_errors, summarize
 from .secrets import references, secret_errors
 from .transform import InvalidTransform, Transform
 
@@ -99,6 +100,10 @@ def build_route(doc: dict[str, Any], rel_file: str, *, allow_python: bool = Fals
     if len(set(names)) != len(names):
         raise ConfigError("un paramètre de chemin est répété")
     regex, params = compile_path(path)
+    if "local_file" in doc:
+        return _build_file_route(doc, rel_file, route_id, regex, params, allow_python)
+    if "schema" in doc:
+        raise ConfigError("`schema` : ne sert qu'avec `local_file` (fichier déposé)")
 
     upstream = doc["upstream"]
     parts = _split_url(upstream, "upstream")
@@ -150,6 +155,98 @@ def build_route(doc: dict[str, Any], rel_file: str, *, allow_python: bool = Fals
         retries=doc.get("retries"),
         pagination=Pagination.from_doc(doc["pagination"]) if "pagination" in doc else None,
         transform=transform,
+    )
+
+
+# Ce qui n'a de sens qu'avec un appel à une API amont : refusé, pas ignoré, sur un fichier déposé.
+UPSTREAM_ONLY = (
+    "upstream_method",
+    "upstream_body",
+    "headers",
+    "forward_headers",
+    "forward_query",
+    "auth",
+    "timeout",
+    "verify_ssl",
+    "debug",
+    "cache_errors",
+    "retries",
+    "pagination",
+)
+
+
+def _check_file_template(template: str, params: tuple[str, ...]) -> None:
+    """`local_file` : un chemin relatif à FILES_DIR, dont seuls les {paramètres} varient."""
+    for name in PARAM_RE.findall(template):
+        if name not in params:
+            raise ConfigError(f"`local_file` utilise {{{name}}}, absent de `path`")
+    if "{" in PARAM_RE.sub("", template) or "}" in PARAM_RE.sub("", template):
+        raise ConfigError("`local_file` : accolade mal placée (un paramètre s'écrit {nom})")
+    for segment in template.split("/"):
+        if segment in {"", ".", ".."}:
+            raise ConfigError("`local_file` : segment vide, '.' ou '..' interdit")
+        if segment.startswith("."):
+            raise ConfigError(
+                "`local_file` : un fichier ou dossier caché (commençant par '.') n'est jamais servi"
+            )
+        if segment.lower().endswith(".tmp"):
+            raise ConfigError(
+                "`local_file` : un fichier *.tmp (écriture en cours) n'est jamais servi"
+            )
+
+
+def _build_file_route(
+    doc: dict[str, Any],
+    rel_file: str,
+    route_id: str,
+    regex: Any,
+    params: tuple[str, ...],
+    allow_python: bool,
+) -> Route:
+    """Une route qui sert un fichier JSON déposé sous FILES_DIR plutôt qu'une API amont."""
+    for name in UPSTREAM_ONLY:
+        if name in doc:
+            raise ConfigError(f"`{name}` : sans objet avec `local_file` (réservé à `upstream`)")
+    if doc.get("methods", ["GET"]) != ["GET"]:
+        raise ConfigError("`methods` : une route `local_file` ne sert que GET")
+    template = doc["local_file"]
+    _check_file_template(template, params)
+    schema = doc.get("schema")
+    if schema is not None and any(part == "" or part.startswith(".") for part in schema.split("/")):
+        raise ConfigError("`schema` : chemin invalide (ni segment caché, ni '.' ni '..')")
+    try:
+        transform = Transform.from_doc(doc, allow_python=allow_python)
+    except InvalidTransform as exc:
+        raise ConfigError(str(exc)) from None
+    if "cache_ttl" in doc and transform is None:
+        raise ConfigError(
+            "`cache_ttl` : pour un fichier déposé, le cache évite de refaire la transformation ; "
+            "sans `transform`, `transform_python` ni `inject_data` il n'a pas d'objet "
+            "(le fichier est déjà gardé en mémoire, et relu dès qu'il change)"
+        )
+    return Route(
+        id=route_id,
+        file=rel_file,
+        path=doc["path"],
+        methods=("GET",),
+        upstream=None,
+        upstream_method=None,
+        upstream_body=None,
+        headers={},
+        forward_headers=frozenset(),
+        forward_query=frozenset(),
+        public=doc.get("public", False),
+        timeout=30.0,
+        verify_ssl=True,
+        debug=False,
+        description=doc.get("description", ""),
+        secrets=frozenset(),
+        definition=doc,
+        regex=regex,
+        cache_ttl=doc.get("cache_ttl"),
+        transform=transform,
+        local_file=template,
+        schema=schema,
     )
 
 
@@ -251,3 +348,15 @@ def build_auth(doc: dict[str, Any], rel_file: str, digest: str) -> AuthConfig:
 def parse_auth(raw: bytes, rel_file: str, *, allow_python: bool = False) -> AuthConfig:
     # `allow_python` : interface commune des analyseurs, sans objet pour un fournisseur d'auth.
     return build_auth(_validated("auth", raw), rel_file, hashlib.sha256(raw).hexdigest())
+
+
+# ---------------------------------------------------------------------------- schémas de fichiers
+
+
+def parse_schema(raw: bytes, rel_file: str, *, allow_python: bool = False) -> FileSchema:
+    """Un JSON Schema de ``config/schemas/``. `allow_python` : sans objet ici (voir parse_auth)."""
+    try:
+        validator = compile_schema(parse_json(raw))
+    except SchemaProblem as exc:
+        raise ConfigError(str(exc)) from None
+    return FileSchema(rel_file, hashlib.sha256(raw).hexdigest(), validator)
