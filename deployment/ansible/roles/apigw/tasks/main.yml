@@ -1,0 +1,214 @@
+---
+# Aucune valeur secrète ne passe par une variable : les secrets sont des fichiers copiés tels quels
+# (`copy src`), le mot de passe du registre est lu dans un fichier. Tout ce qui est affiché ne
+# contient que des noms de secrets.
+
+- name: Vérifier l'utilisateur de déploiement
+  ansible.builtin.assert:
+    that: apigw_owner is defined
+    fail_msg: >-
+      Définissez ansible_user dans l'inventaire (l'utilisateur SSH qui dépose les routes dans
+      config/), ou apigw_owner.
+
+- name: Vérifier le moteur, le dossier et le port
+  ansible.builtin.assert:
+    that:
+      - apigw_engine in ['docker', 'podman']
+      - apigw_dir is match('^/[^ ]+$')
+      - apigw_port | int in range(1, 65536)
+    fail_msg: >-
+      apigw_engine doit valoir docker ou podman, apigw_dir être un chemin absolu sans espace et
+      apigw_port un port entre 1 et 65535.
+
+# Le module find ne lit pas le contenu : il ne renvoie que les noms, les types et les tailles. Il
+# s'exécute sur la machine qui lance Ansible, là où se trouvent les fichiers.
+- name: Lister les secrets à déposer (les noms seulement)
+  ansible.builtin.find:
+    paths: "{{ apigw_secrets_src }}"
+    file_type: any
+    hidden: true
+  delegate_to: localhost
+  become: false
+  register: apigw_secrets_found
+  when: apigw_secrets_src | length > 0 and apigw_secrets_src is directory
+
+- name: Retenir la liste des secrets
+  ansible.builtin.set_fact:
+    apigw_secret_files: "{{ apigw_secrets_found.files | default([]) }}"
+
+- name: Vérifier le dossier des secrets
+  ansible.builtin.assert:
+    that: apigw_secrets_src | length == 0 or apigw_secrets_src is directory
+    fail_msg: >-
+      apigw_secrets_src doit être un dossier existant de la machine qui lance Ansible, avec un
+      fichier par secret (reçu : « {{ apigw_secrets_src }} »).
+
+- name: Vérifier les fichiers de secrets (les noms seulement)
+  ansible.builtin.assert:
+    that:
+      - apigw_refused_secret_entries | length == 0
+      - apigw_bad_secret_names | length == 0
+      - apigw_empty_secret_files | length == 0
+    fail_msg: >-
+      Le dossier apigw_secrets_src ne contient que des fichiers non vides, un par secret, nommés avec
+      des lettres, des chiffres et _ (64 caractères au plus). Sous-dossiers et liens refusés :
+      {{ apigw_refused_secret_entries }}. Noms refusés : {{ apigw_bad_secret_names }}.
+      Fichiers vides : {{ apigw_empty_secret_files }}.
+  vars:
+    apigw_refused_secret_entries: >-
+      {{ apigw_secret_files | rejectattr('isreg') | map(attribute='path') | map('basename') | list }}
+    apigw_bad_secret_names: >-
+      {{ apigw_secret_files | selectattr('isreg') | map(attribute='path') | map('basename')
+         | reject('match', '^[A-Za-z0-9_]{1,64}$') | list }}
+    apigw_empty_secret_files: >-
+      {{ apigw_secret_files | selectattr('isreg') | selectattr('size', 'eq', 0)
+         | map(attribute='path') | map('basename') | list }}
+
+- name: Vérifier les variables d'environnement
+  ansible.builtin.assert:
+    that:
+      - apigw_env is mapping
+      - apigw_bad_env_names | length == 0
+    fail_msg: >-
+      apigw_env est un dictionnaire { NOM: valeur } dont les noms sont en MAJUSCULES et ne commencent
+      jamais par APIGW_SECRET_ (un secret est un fichier de apigw_secrets_src). Noms refusés :
+      {{ apigw_bad_env_names }}.
+  vars:
+    apigw_bad_env_names: >-
+      {{ (apigw_env | dict2items | rejectattr('key', 'match', '^(?!APIGW_SECRET_)[A-Z][A-Z0-9_]*$')
+          | map(attribute='key') | list) if apigw_env is mapping else [] }}
+
+- name: Vérifier le mot de passe du registre
+  ansible.builtin.assert:
+    that: apigw_registry_user | length == 0 or apigw_registry_password_file is file
+    fail_msg: >-
+      Avec apigw_registry_user, apigw_registry_password_file doit être un fichier existant de la
+      machine qui lance Ansible (le mot de passe ou le jeton du registre, rien d'autre).
+
+# --------------------------------------------------------------------------- dossiers
+
+- name: Créer les dossiers
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner | default(apigw_owner) }}"
+    group: "{{ item.group | default(omit) }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ apigw_dir }}", mode: "0755" }
+    - { path: "{{ apigw_dir }}/config", mode: "0755" } # déposée par le dépôt de routes
+    # Sans dossier routes/, la gateway se déclare inutilisable (/health répond 503) : vide, elle
+    # répond « ok » avec 0 route, en attendant la première synchronisation.
+    - { path: "{{ apigw_dir }}/config/routes", mode: "0755" }
+    - { path: "{{ apigw_dir }}/certs", mode: "0755" }
+    - path: "{{ apigw_dir }}/files" # les fichiers déposés par les producteurs
+      mode: "{{ apigw_files_mode }}"
+      owner: "{{ apigw_files_owner }}"
+      group: "{{ apigw_files_group | default(omit, true) }}"
+    # Les secrets : à l'utilisateur du conteneur seul (root passe outre, Ansible aussi).
+    - path: "{{ apigw_dir }}/secrets"
+      mode: "0500"
+      owner: "{{ apigw_uid }}"
+      group: "{{ apigw_gid }}"
+  loop_control:
+    label: "{{ item.path }}"
+
+# --------------------------------------------------------------------------- fichiers de la pile
+
+- name: Copier docker-compose.yml
+  ansible.builtin.copy:
+    src: "{{ apigw_compose_src }}"
+    dest: "{{ apigw_dir }}/docker-compose.yml"
+    owner: "{{ apigw_owner }}"
+    mode: "0644"
+
+- name: Écrire .env (réglages, sans secret)
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ apigw_dir }}/.env"
+    owner: "{{ apigw_owner }}"
+    mode: "0644"
+
+- name: Copier les certificats d'entreprise
+  ansible.builtin.copy:
+    src: "{{ apigw_certs_src | regex_replace('/*$', '/') }}"
+    dest: "{{ apigw_dir }}/certs/"
+    owner: "{{ apigw_owner }}"
+    mode: "0644"
+    directory_mode: "0755"
+  when: apigw_certs_src | length > 0
+
+# --------------------------------------------------------------------------- secrets
+
+- name: Écrire les secrets (un fichier par secret, lisible par le seul utilisateur du conteneur)
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ apigw_dir }}/secrets/{{ item.path | basename }}"
+    owner: "{{ apigw_uid }}"
+    group: "{{ apigw_gid }}"
+    mode: "0400"
+  loop: "{{ apigw_secret_files | selectattr('isreg') | list }}"
+  no_log: true # le contenu ne s'affiche jamais, ni en cas d'erreur ni avec --diff
+  diff: false
+
+- name: Secrets déployés (les noms seulement)
+  ansible.builtin.debug:
+    msg: >-
+      {{ (apigw_secret_files | map(attribute='path') | map('basename') | sort | join(', '))
+         or 'aucun secret fourni' }}
+
+# --------------------------------------------------------------------------- la pile
+
+- name: Se connecter au registre d'images
+  ansible.builtin.command:
+    cmd: "{{ apigw_engine }} login {{ apigw_registry }} --username {{ apigw_registry_user }} --password-stdin"
+    stdin: "{{ lookup('ansible.builtin.file', apigw_registry_password_file, rstrip=false) }}"
+    stdin_add_newline: false
+  changed_when: false
+  no_log: true
+  when:
+    - apigw_registry_user | length > 0
+    - not ansible_check_mode
+
+- name: Télécharger l'image
+  ansible.builtin.command:
+    cmd: "{{ apigw_compose }} pull"
+    chdir: "{{ apigw_dir }}"
+  changed_when: false
+  when:
+    - apigw_pull | bool
+    - not ansible_check_mode
+
+- name: Démarrer ou mettre à jour la pile
+  ansible.builtin.command:
+    cmd: "{{ apigw_compose }} up -d"
+    chdir: "{{ apigw_dir }}"
+  register: apigw_up
+  # « Running » = rien à faire ; une création, un démarrage ou un redémarrage = un changement.
+  changed_when: (apigw_up.stdout ~ apigw_up.stderr) is search('Creat|Start|Restart')
+  when: not ansible_check_mode # --check montre les fichiers qui changeraient, sans toucher à la pile
+
+- name: Attendre que l'application réponde
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ apigw_port }}/health"
+    return_content: true
+    use_proxy: false
+  register: apigw_health
+  until: apigw_health.status == 200
+  retries: "{{ apigw_health_retries }}"
+  delay: "{{ apigw_health_delay }}"
+  changed_when: false
+  when: not ansible_check_mode
+
+- name: Vérifier l'état annoncé par /health
+  ansible.builtin.assert:
+    that: apigw_health.json.status == 'ok'
+    fail_msg: >-
+      La gateway répond mais n'est pas « ok » : {{ apigw_health.json | to_json }}.
+      Un secret manque (routes.degraded), un consommateur n'a pas de clé utilisable
+      (clients.degraded) ou un fichier de configuration est refusé (routes.errors) :
+      les logs du conteneur donnent le détail ({{ apigw_compose }} logs).
+    success_msg: "La gateway répond sur le port {{ apigw_port }} : {{ apigw_health.json | to_json }}"
+  when:
+    - apigw_require_healthy | bool
+    - not ansible_check_mode

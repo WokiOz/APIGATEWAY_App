@@ -1,0 +1,108 @@
+name: Déployer la pile
+
+# À lancer à la main (Actions > Déployer la pile > Run workflow) : prépare le serveur (dossiers,
+# docker-compose.yml, .env, secrets), télécharge l'image et démarre ou met à jour le conteneur.
+# À lancer une première fois avant « Déployer la configuration », puis à chaque changement de
+# version, de réglage (deploy/vars.yml) ou de secret. Sans changement, rien n'est redémarré.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gateway_ref:
+        description: "Version de la gateway : un tag (v1.0.0) ou main. Sinon la variable APIGW_GATEWAY_REF, sinon main"
+        type: string
+        default: ""
+      dry_run:
+        description: "Essai à blanc (ansible --check --diff) : montre ce qui changerait, sans rien modifier"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apigw-deploy # un seul déploiement à la fois, de la configuration comme de la pile
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Déployer la pile
+    if: github.ref == 'refs/heads/main' # jamais depuis une autre branche
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # environment: production # facultatif : réserve les secrets à ce job (Settings > Environments)
+    env:
+      DEPLOY_HOST: ${{ vars.APIGW_DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.APIGW_DEPLOY_USER }}
+      DEPLOY_DIR: ${{ vars.APIGW_DEPLOY_DIR || '/srv/apigw' }}
+      SSH_PORT: ${{ vars.APIGW_DEPLOY_SSH_PORT }}
+      KNOWN_HOSTS: ${{ vars.APIGW_DEPLOY_KNOWN_HOSTS }}
+      GATEWAY_PORT: ${{ vars.APIGW_PORT || '18007' }}
+      GATEWAY_REF: ${{ inputs.gateway_ref || vars.APIGW_GATEWAY_REF || 'main' }}
+      ALLOW_PYTHON_TRANSFORM: ${{ vars.APIGW_ALLOW_PYTHON_TRANSFORM == 'true' }}
+      DRY_RUN: ${{ inputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Récupérer le playbook (dépôt de la gateway)
+        uses: actions/checkout@v4
+        with:
+          repository: WokiOz/APIGATEWAY_App
+          ref: ${{ env.GATEWAY_REF }}
+          token: ${{ secrets.APIGW_GATEWAY_TOKEN || github.token }}
+          path: gateway
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Installer Ansible
+        run: pip install "ansible-core>=2.22,<2.23"
+
+      - name: Préparer SSH
+        env:
+          SSH_KEY: ${{ secrets.APIGW_DEPLOY_SSH_KEY }}
+        run: bash deploy/prepare-ssh.sh >> "$GITHUB_ENV"
+
+      # Un fichier par secret APIGW_SECRET_<NOM> (le préfixe est retiré), jamais une variable ni une
+      # ligne de commande. Les autres secrets du dépôt ne sont pas transmis.
+      - name: Préparer les secrets
+        env:
+          SECRETS_JSON: ${{ toJSON(secrets) }}
+          REGISTRY_PASSWORD: ${{ secrets.APIGW_REGISTRY_PASSWORD }}
+        run: |
+          python3 deploy/write-secrets.py "$RUNNER_TEMP/apigw-secrets"
+          if [ -n "$REGISTRY_PASSWORD" ]; then
+            (umask 077; printf '%s' "$REGISTRY_PASSWORD" > "$RUNNER_TEMP/registry-password")
+          fi
+
+      - name: Déployer avec Ansible
+        run: |
+          # La CI de la gateway publie les images main et 1.2.3 (pour le tag v1.2.3).
+          case "$GATEWAY_REF" in
+            v[0-9]*) image_tag="${GATEWAY_REF#v}" ;;
+            *) image_tag="$GATEWAY_REF" ;;
+          esac
+          args=(
+            -i deploy/inventory.yml
+            -e @deploy/vars.yml
+            -e "apigw_dir=$DEPLOY_DIR"
+            -e "apigw_port=$GATEWAY_PORT"
+            -e "apigw_image_tag=${image_tag//\//-}"
+            -e "apigw_allow_python_transform=$ALLOW_PYTHON_TRANSFORM"
+            -e "apigw_secrets_src=$RUNNER_TEMP/apigw-secrets"
+          )
+          if [ -f "$RUNNER_TEMP/registry-password" ]; then
+            args+=(-e "apigw_registry_password_file=$RUNNER_TEMP/registry-password")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--check --diff)
+          fi
+          ansible-playbook "${args[@]}" gateway/deployment/ansible/deploy.yml
+
+      - name: Effacer les secrets de cette machine
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/apigw-secrets" "$RUNNER_TEMP/registry-password" "$DEPLOY_SSH_KEY_FILE"

@@ -1,0 +1,10 @@
+---
+# Copiez ce fichier (inventory.yml) dans votre dépôt de configuration et adaptez-le.
+all:
+  children:
+    apigw:
+      hosts:
+        gateway:
+          ansible_host: gateway.example.com
+          # L'utilisateur SSH : il possède /srv/apigw/config et y dépose les routes (rsync).
+          ansible_user: deploy

@@ -1,0 +1,78 @@
+name: Valider la configuration
+
+# Workflow réutilisable : à appeler depuis le dépôt de routes (voir deployment/routes-repo/).
+# Il installe la gateway et lance `python -m apigw check` sur la configuration : JSON valide,
+# JSON Schemas des routes, des fournisseurs et des consommateurs, références entre fichiers,
+# routes en double. Une configuration refusée ici l'aurait été par la gateway : elle n'est jamais
+# déployée.
+#
+#   jobs:
+#     validate:
+#       uses: WokiOz/APIGATEWAY_App/.github/workflows/validate-config.yml@main
+#       with:
+#         allow_python_transform: ${{ vars.APIGW_ALLOW_PYTHON_TRANSFORM == 'true' }}
+
+on:
+  workflow_call:
+    inputs:
+      config_path:
+        description: Dossier de configuration à valider, relatif à la racine du dépôt appelant
+        type: string
+        default: "."
+      gateway_repository:
+        description: Dépôt du code de la gateway
+        type: string
+        default: WokiOz/APIGATEWAY_App
+      gateway_ref:
+        description: Branche, tag ou commit du code de la gateway (un tag fige la version)
+        type: string
+        default: main
+      allow_python_transform:
+        description: >-
+          La même valeur que ALLOW_PYTHON_TRANSFORM en production, sinon une route validée ici
+          serait refusée (ou l'inverse) par la gateway déployée
+        type: boolean
+        default: false
+    secrets:
+      gateway_token:
+        description: Jeton de lecture du dépôt de la gateway (seulement s'il est privé)
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Valider la configuration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer la configuration
+        uses: actions/checkout@v4
+        with:
+          path: config-repo
+          persist-credentials: false
+
+      - name: Récupérer le code de la gateway
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.gateway_repository }}
+          ref: ${{ inputs.gateway_ref }}
+          token: ${{ secrets.gateway_token || github.token }}
+          path: gateway
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13" # celui de l'image conteneur
+          cache: pip
+          cache-dependency-path: gateway/pyproject.toml
+
+      - name: Installer la gateway
+        run: pip install ./gateway
+
+      - name: Valider
+        shell: bash
+        env:
+          ALLOW_PYTHON_TRANSFORM: ${{ inputs.allow_python_transform }}
+          CONFIG_PATH: ${{ inputs.config_path }}
+        run: python -m apigw check "config-repo/${CONFIG_PATH}"
