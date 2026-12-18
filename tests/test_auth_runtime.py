@@ -492,7 +492,11 @@ async def test_a_provider_edit_that_breaks_it_keeps_the_previous_one_and_its_tok
         assert (await gw.client.get("/x")).status_code == 200
         health = (await gw.client.get("/health")).json()
     assert idp.count == 1
-    assert health["status"] == "degraded" and health["auth"] == {"loaded": 1, "errors": 1}
+    assert health["status"] == "degraded" and health["auth"] == {
+        "loaded": 1,
+        "errors": 1,
+        "failing": 0,
+    }
 
 
 async def test_deleting_the_provider_closes_the_routes_that_used_it(env, exchange):

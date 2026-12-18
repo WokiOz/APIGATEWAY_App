@@ -43,15 +43,45 @@ jobs:
       - name: Construire et tester l'image (mêmes restrictions que docker-compose.yml)
         run: |
           docker build -t apigw:smoke .
+          # Secrets factices, propres à ce test : sans eux /health serait « degraded » (les routes
+          # d'exemple en réclament). Lisibles par l'utilisateur 10001 du conteneur.
+          mkdir -p smoke/secrets
+          for name in GITHUB_TOKEN ARIA_USER ARIA_PASSWORD; do echo "ci-$name" > "smoke/secrets/$name"; done
+          openssl rand -hex 32 > smoke/secrets/CLIENT_RUNDECK_KEY
+          openssl rand -hex 32 > smoke/secrets/ADMIN_KEY
+          chmod 755 smoke/secrets && chmod 644 smoke/secrets/*
           docker run -d --name gw -p 18007:18007 \
             --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
-            -v "$PWD/config:/code/config:ro" -v "$PWD/secrets:/code/secrets:ro" \
+            -v "$PWD/config:/code/config:ro" -v "$PWD/smoke/secrets:/code/secrets:ro" \
             -v apigw-smoke-cache:/code/cache apigw:smoke
           for i in $(seq 1 30); do curl -fsS http://localhost:18007/health && break; sleep 1; done
           curl -fsS http://localhost:18007/health | grep -q '"status":"ok"'
           curl -fsS http://localhost:18007/health | grep -q '"ready":true'  # cache disque utilisable
           docker exec gw python -m apigw.healthcheck
           test "$(docker exec gw id -u)" = "10001"
+
+      - name: Clés d'API et administration dans le conteneur durci
+        run: |
+          URL=http://localhost:18007
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          CLIENT_KEY=$(cat smoke/secrets/CLIENT_RUNDECK_KEY)
+          ADMIN_KEY=$(cat smoke/secrets/ADMIN_KEY)
+          test "$(code $URL/github/orgs/acme/repos)" = 401                           # fermé par défaut
+          test "$(code $URL/chemin-inconnu)" = 401                                   # pas d'énumération
+          test "$(code -H "X-API-Key: $ADMIN_KEY" $URL/github/orgs/acme/repos)" = 401  # la clé d'admin n'ouvre aucune route
+          test "$(code -H "X-API-Key: $CLIENT_KEY" $URL/aria/projects)" = 403        # clé valide, route hors de sa liste
+          test "$(code $URL/github/rate-limit)" != 401                               # route publique : aucune clé demandée
+          test "$(code $URL/_admin/routes)" = 401                                    # administration fermée sans clé
+          test "$(code -H "X-Admin-Key: $CLIENT_KEY" $URL/_admin/routes)" = 401      # une clé client n'ouvre pas l'administration
+          test "$(code -H "X-Admin-Key: $ADMIN_KEY" $URL/_admin/routes)" = 200
+          curl -fsS -H "X-Admin-Key: $ADMIN_KEY" $URL/_admin/routes/details | grep -q '"state": *"ok"'
+          # Aucune clé ni dans l'administration ni dans les logs (un `!` ne ferait pas échouer l'étape)
+          if curl -fsS -H "X-Admin-Key: $ADMIN_KEY" $URL/_admin/routes/details | grep -qF -e "$CLIENT_KEY" -e "$ADMIN_KEY"; then
+            echo "une clé figure dans l'administration"; exit 1
+          fi
+          if docker logs gw 2>&1 | grep -qF -e "$CLIENT_KEY" -e "$ADMIN_KEY"; then
+            echo "une clé figure dans les logs"; exit 1
+          fi
 
       - name: Transformation (JMESPath et Python) dans le conteneur durci
         run: |
@@ -78,7 +108,7 @@ jobs:
             -v "$PWD/smoke/config3:/code/config:ro" -v "$PWD/smoke/files:/code/files:ro" \
             -v apigw-smoke-cache3:/code/cache apigw:smoke
           for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18009/health && break; sleep 1; done
-          curl -fsS http://127.0.0.1:18009/health | grep -q '"files":{"routes":1,"ready":true}'
+          curl -fsS http://127.0.0.1:18009/health | grep -q '"files":{"routes":1,"ready":true,"errors":0}'
           sh scripts/smoke-files.sh http://127.0.0.1:18009 smoke/files
           docker logs gw3 2>&1 | grep -q 'fichier déposé refusé'  # le dépôt invalide a été signalé
 

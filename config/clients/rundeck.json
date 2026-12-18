@@ -1,0 +1,6 @@
+{
+  "name": "rundeck",
+  "description": "Rundeck : appelle les routes GitHub et Rundeck. Sa clé (en-tête X-API-Key) est lue dans le secret CLIENT_RUNDECK_KEY.",
+  "key": "${secret:CLIENT_RUNDECK_KEY}",
+  "routes": ["/github/*", "/rundeck/*"]
+}

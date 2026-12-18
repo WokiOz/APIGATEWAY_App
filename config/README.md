@@ -7,6 +7,7 @@ toute modification passe par une pull request relue, puis est déployée sans re
 config/
 ├── routes/        une route = un fichier JSON (sous-dossiers libres, ex. routes/github/…)
 ├── auth/          un fournisseur d'authentification amont = un fichier JSON (facultatif)
+├── clients/       un consommateur de la gateway = un fichier JSON : sa clé et ses routes
 └── schemas/       un JSON Schema par sorte de fichier déposé (facultatif)
 ```
 
@@ -21,6 +22,34 @@ version valide reste en service.
 Les routes ne contiennent **jamais** de valeur secrète, seulement des références
 `${secret:NOM}` (voir « Secrets » dans le README du code). Un en-tête `Authorization`,
 `X-API-Key`… écrit en clair est refusé au chargement.
+
+## Qui peut appeler quoi : `clients/`
+
+Toute route est **fermée par défaut** : sans clé d'API valide, la gateway répond 401. Chaque
+consommateur (Rundeck, un job CI, un portail…) a son fichier dans `clients/` : sa clé et les
+chemins qu'il peut appeler. La clé n'est jamais écrite dans le fichier, seulement le nom du secret :
+
+```json
+{
+  "name": "rundeck",
+  "description": "Jobs Rundeck : routes GitHub et Rundeck.",
+  "key": "${secret:CLIENT_RUNDECK_KEY}",
+  "routes": ["/github/*", "/rundeck/*"]
+}
+```
+
+- `routes` : des chemins où `*` remplace n'importe quelle suite de caractères (`/github/*` couvre
+  `/github/rate-limit` et `/github/orgs/acme/repos`, pas `/github`). Le motif est comparé au chemin
+  réellement appelé.
+- Un consommateur appelle avec `X-API-Key: <sa clé>` : **401** si elle manque ou est invalide,
+  **403** si elle est valide mais que le chemin n'est pas dans `routes`.
+- Une route ouverte à tous s'écrit `"public": true` **dans la route**, pas ici.
+- Créer ou changer le secret `CLIENT_RUNDECK_KEY` se fait côté serveur (`secrets/CLIENT_RUNDECK_KEY`,
+  16 à 256 caractères imprimables : `openssl rand -hex 32`). Le dépôt de configuration ne contient
+  jamais de clé, et la clé d'administration (`ADMIN_KEY`) n'a pas de fichier ici.
+- Deux consommateurs ne peuvent ni porter le même `name`, ni partager le même secret.
+
+Tout est dans « Sécurité des appels entrants » du README du code.
 
 ## Cache, pagination, nouvelles tentatives
 

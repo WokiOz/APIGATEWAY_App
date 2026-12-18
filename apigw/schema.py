@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -16,16 +17,39 @@ from typing import Any
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
-from jsonschema.validators import validator_for
+from jsonschema.validators import extend, validator_for
 
 SCHEMA_DIR = Path(__file__).parent / "schemas"
 
 
+def _end_of_text(pattern: str) -> str:
+    """Un ``$`` final désigne la fin du texte en JSON Schema (ECMA 262). En Python il accepte
+    aussi un retour à la ligne final : ``"a\\n"`` passerait ``^[a-z]+$``. On le remplace par
+    ``\\Z`` (un ``$`` précédé d'un nombre impair de ``\\`` est un ``$`` littéral : on n'y touche
+    pas)."""
+    if pattern.endswith("$"):
+        body = pattern[:-1]
+        if (len(body) - len(body.rstrip("\\"))) % 2 == 0:
+            return body + "\\Z"
+    return pattern
+
+
+def _pattern(validator: Any, pattern: str, instance: Any, schema: Any) -> Iterator[ValidationError]:
+    if validator.is_type(instance, "string") and not re.search(_end_of_text(pattern), instance):
+        yield ValidationError(f"{instance!r} does not match {pattern!r}")
+
+
 @lru_cache
-def _validator(kind: str) -> Draft202012Validator:
+def strict(base: Any) -> Any:
+    """La classe de validation `base` avec ``pattern`` appliqué comme le prévoit JSON Schema."""
+    return extend(base, {"pattern": _pattern})
+
+
+@lru_cache
+def _validator(kind: str) -> Any:
     schema = json.loads((SCHEMA_DIR / f"{kind}.schema.json").read_text("utf-8"))
     Draft202012Validator.check_schema(schema)
-    return Draft202012Validator(schema)
+    return strict(Draft202012Validator)(schema)
 
 
 def schema_errors(kind: str, doc: Any) -> list[str]:
@@ -152,7 +176,7 @@ def compile_schema(doc: dict[str, Any]) -> Any:
         ) from None
     except RecursionError:
         raise SchemaProblem("JSON Schema trop imbriqué") from None
-    return kind(doc)
+    return strict(kind)(doc)
 
 
 MAX_COUNTED = 1000  # on arrête de compter les écarts au-delà : un fichier énorme reste rapide

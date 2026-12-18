@@ -815,21 +815,29 @@ async def test_health_reports_the_file_routes(env):
     env.file_route("export", "export.json")
     async with running(env) as gw:
         health = (await gw.client.get("/health")).json()
-    assert health["status"] == "ok" and health["files"] == {"routes": 1, "ready": True}
+    assert health["status"] == "ok" and health["files"] == {"routes": 1, "ready": True, "errors": 0}
 
 
 async def test_health_degrades_when_the_files_folder_is_missing(env):
     env.file_route("export", "export.json")
     async with running(env, files_dir=env.root / "absent") as gw:
         health = (await gw.client.get("/health")).json()
-    assert health["status"] == "degraded" and health["files"] == {"routes": 1, "ready": False}
+    assert health["status"] == "degraded" and health["files"] == {
+        "routes": 1,
+        "ready": False,
+        "errors": 0,
+    }
 
 
 async def test_a_missing_folder_is_harmless_without_file_routes(env):
     env.route("api")
     async with running(env, files_dir=env.root / "absent") as gw:
         health = (await gw.client.get("/health")).json()
-    assert health["status"] == "ok" and health["files"] == {"routes": 0, "ready": False}
+    assert health["status"] == "ok" and health["files"] == {
+        "routes": 0,
+        "ready": False,
+        "errors": 0,
+    }
 
 
 async def test_a_reshaped_file_route_does_not_need_the_disk_cache(env):
