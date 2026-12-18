@@ -13,6 +13,8 @@ services:
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       WATCH_POLLING: ${WATCH_POLLING:-false}
       CACHE_MAX_MB: ${CACHE_MAX_MB:-500}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-10}
+      FILES_MEMORY_MB: ${FILES_MEMORY_MB:-256}
       ALLOW_PYTHON_TRANSFORM: ${ALLOW_PYTHON_TRANSFORM:-false}
       PYTHON_TRANSFORM_MB: ${PYTHON_TRANSFORM_MB:-512}
     # Secrets passés en variables : ajoutez APIGW_SECRET_<NOM> sous `environment:`
@@ -21,6 +23,7 @@ services:
       - ./config:/code/config:ro   # routes (dépôt de routes), rechargées à chaud
       - ./secrets:/code/secrets:ro # un fichier par secret : secrets/NOM (relu à chaque usage)
       - ./certs:/code/certs:ro     # CA d'entreprise (.crt, .pem, .cer), lues au démarrage
+      - ./files:/code/files:ro     # fichiers JSON déposés par les producteurs (ex. Rundeck)
       - cache:/code/cache          # cache disque des réponses amont : le seul volume en écriture
     read_only: true
     tmpfs:

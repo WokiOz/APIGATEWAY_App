@@ -11,8 +11,8 @@ Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Aut
 > **État d'avancement** — livraison par lots, un commit par lot (voir la fin de ce document).
 > Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets,
 > authentification amont (dont l'auth en 2 étapes), cache disque, pagination automatique,
-> nouvelles tentatives, surveillance des limites de débit et transformation des réponses
-> (JMESPath, `inject_data`, Python facultatif).
+> nouvelles tentatives, surveillance des limites de débit, transformation des réponses
+> (JMESPath, `inject_data`, Python facultatif) et fichiers JSON déposés (`local_file`).
 
 ## Démarrage rapide
 
@@ -24,7 +24,8 @@ curl http://localhost:18007/health
 ```
 
 `podman-compose up -d` fonctionne de la même façon. L'application écoute sur le port **18007**
-(variable `PORT`). Le compose monte `./config` et `./certs` en lecture seule.
+(variable `PORT`). Le compose monte `./config`, `./secrets`, `./certs` et `./files` en lecture
+seule ; seul le cache disque est en écriture.
 
 ### Sans conteneur (VS Code Remote-SSH, poste de dev)
 
@@ -69,7 +70,9 @@ sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une r
 | Champ | Défaut | Rôle |
 |---|---|---|
 | `path` *(requis)* | | Chemin exposé. `{param}` = un segment. `/health` et `/_admin/*` sont réservés. |
-| `upstream` *(requis)* | | URL amont. `{param}` et `${secret:NOM}` sont encodés dans l'URL, jamais dans l'hôte. |
+| `upstream` *(requis, ou `local_file`)* | | URL amont. `{param}` et `${secret:NOM}` sont encodés dans l'URL, jamais dans l'hôte. |
+| `local_file` *(requis, ou `upstream`)* | | Fichier JSON déposé sur le serveur, au lieu d'un appel amont : voir « Fichiers déposés ». |
+| `schema` | aucun | Avec `local_file` : JSON Schema (`config/schemas/…`) que le fichier doit respecter. |
 | `methods` | `["GET"]` | Méthodes exposées : GET, POST, PUT, PATCH, DELETE. |
 | `upstream_method` | méthode reçue | Ex. exposer un GET qui fait un POST en amont. |
 | `upstream_body` | corps du client | Corps JSON fixe envoyé à l'amont (`{param}` et `${secret:NOM}` possibles dans les textes). |
@@ -79,7 +82,7 @@ sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une r
 | `auth` | aucune | Nom d'un fournisseur de `config/auth/` : il ajoute le jeton à chaque appel amont. |
 | `public` | `false` | `true` : route ouverte, sans clé. |
 | `timeout` | `30` | Secondes, pour chaque appel amont. |
-| `cache_ttl` | aucun | Garde la réponse amont ce nombre de secondes (1 à 604 800), voir « Cache ». |
+| `cache_ttl` | aucun | Garde la réponse amont ce nombre de secondes (1 à 604 800), voir « Cache ». Avec `local_file` : seulement si la route transforme. |
 | `cache_errors` | `false` | Garde aussi les erreurs 4xx/5xx (jamais le 401). Demande `cache_ttl`. |
 | `retries` | `2` | Nouvelles tentatives sur 429/502/503/504 et connexion impossible (0 à 5), voir « Fiabilité ». |
 | `pagination` | aucune | Suit toutes les pages d'une liste et rend un seul tableau, voir « Pagination ». |
@@ -491,22 +494,170 @@ jamais la valeur.
 > `ALLOW_PYTHON_TRANSFORM` que si ceux qui écrivent les routes sont de confiance. Linux
 > seulement (limites système `resource`) ; une exécution coûte une trentaine de millisecondes.
 
+## Fichiers déposés
+
+Un producteur (un job Rundeck, un script…) dépose un fichier JSON sur le serveur ; la gateway
+l'expose derrière une route, avec les mêmes contrôles d'accès que n'importe quelle autre.
+Une route **`local_file`** remplace `upstream` : aucun appel réseau, le fichier est lu sur le disque
+(`config/routes/rundeck/export.json`) :
+
+```json
+{
+  "description": "Export des jobs d'un projet Rundeck",
+  "path": "/rundeck/{project}/export",
+  "local_file": "rundeck/{project}/export.json",
+  "schema": "schemas/rundeck-export.schema.json"
+}
+```
+
+`GET /rundeck/demo/export` sert `files/rundeck/demo/export.json`. Les fichiers vivent dans
+`FILES_DIR` (`./files`, `/code/files` dans le conteneur, monté en **lecture seule**), un sous-dossier
+par producteur. Ajouter ou modifier la route, le schéma ou le fichier est pris en compte sans
+redémarrage.
+
+| Champ | Rôle |
+|---|---|
+| `local_file` *(à la place de `upstream`)* | Chemin du fichier **relatif à `FILES_DIR`**. `{param}` (un paramètre du `path`) peut remplacer un segment entier ou une partie de segment (`exports/{env}-latest.json`). |
+| `schema` | Chemin d'un JSON Schema de `config/schemas/` que le fichier doit respecter pour être servi. |
+| `transform`, `transform_python`, `inject_data` | Comme pour une réponse amont (voir « Transformation des données »). |
+| `cache_ttl` | Seulement avec une transformation, voir « Transformation et cache » plus bas. |
+| `methods` | `GET` seulement (`HEAD` suit). |
+
+Les champs qui n'ont de sens que pour un appel amont (`upstream_method`, `upstream_body`,
+`headers`, `forward_headers`, `forward_query`, `auth`, `timeout`, `verify_ssl`, `debug`,
+`cache_errors`, `retries`, `pagination`) sont **refusés** sur une route `local_file` plutôt
+qu'ignorés en silence : le message de chargement dit lequel.
+
+### Ce qui est exposé, et ce qui ne l'est jamais
+
+- Seuls les fichiers **désignés par une route** sont servis. Un fichier de `FILES_DIR` sans route
+  n'existe pas pour les clients.
+- Le nom du fichier est construit par la route, jamais par le client : une valeur de paramètre ne
+  peut contenir ni `/`, ni `\`, ni `..`, ni caractère de contrôle (400). Un segment qui commence
+  par un point (`.git`, `.cache`) ou qui finit par `.tmp` n'est jamais servi, même s'il existe (404).
+- Un lien symbolique qui sort de `FILES_DIR` n'est pas suivi (404, avertissement dans les logs) ; un
+  lien qui reste dans le dossier l'est. Tout ce qui n'est pas un fichier ordinaire (dossier, tube…) est un 404.
+- Un 404 ne dit jamais où la gateway cherche : `{"error": "file_not_found", "message": "Fichier introuvable."}`.
+- Comme toute route, une route `local_file` exige une clé client sauf `"public": true`.
+
+### Déposer un fichier sans risque
+
+La gateway relit un fichier dès qu'il change. Un producteur qui écrit **directement** dans
+`export.json` peut être lu à moitié écrit : la gateway s'en aperçoit (JSON invalide) et continue de
+servir la version précédente, mais le plus propre est d'écrire à côté puis de **renommer** (atomique
+sur un même disque). Un fichier `.tmp` n'est jamais servi. Exemple, à la fin d'un job Rundeck :
+
+```bash
+#!/bin/sh
+set -eu
+DEST="/srv/apigw/files/rundeck/${RD_JOB_PROJECT}/export.json"
+mkdir -p "$(dirname "$DEST")"
+TMP="$DEST.tmp"
+mon_export_json > "$TMP"     # ← votre commande, qui écrit le JSON sur sa sortie standard
+chmod 644 "$TMP"             # mktemp crée en 0600 : le conteneur (utilisateur 10001) ne le lirait pas
+mv -f "$TMP" "$DEST"         # remplacement atomique : jamais de fichier à moitié écrit
+```
+
+Le conteneur lit en tant qu'utilisateur `10001` : les fichiers doivent être lisibles (644) et les
+dossiers traversables (755). Si SELinux est actif (Podman), montez avec `./files:/code/files:ro,z`.
+`FILES_DIR` ne doit être inscriptible que par les producteurs de confiance.
+
+### Quand un fichier est mauvais
+
+| Situation | Ce que reçoit le client | Dans les logs |
+|---|---|---|
+| Nouveau fichier valide | 200, tout de suite | `fichier déposé chargé` (`version` = 12 premiers caractères du SHA-256) |
+| Mise à jour invalide (JSON coupé, schéma non respecté, trop gros…) et une version valide connue | **200 avec la dernière version valide** | `fichier déposé refusé` une fois par version invalide (pas une par requête), puis `file_stale` dans la ligne `request` |
+| Fichier invalide dès sa première lecture | **502 `file_invalid`** (la catégorie du problème, jamais une donnée) | idem |
+| Fichier absent ou supprimé | 404 `file_not_found` | |
+| Fichier corrigé | 200 à nouveau | `fichier déposé de nouveau valide` |
+
+Sont refusés : fichier vide, plus gros que `MAX_FILE_SIZE_MB`, qui n'est pas de l'UTF-8, qui n'est
+pas du JSON strict (`NaN`, `Infinity`, imbrication démesurée), ou qui ne respecte pas son schéma.
+La dernière version valide est gardée **en mémoire** : elle est perdue au redémarrage de la gateway,
+ou quand le fichier sort de la mémoire (`FILES_MEMORY_MB`, les moins demandés d'abord).
+
+### Schéma de validation (`config/schemas/`)
+
+Pour qu'un fichier de forme inattendue ne soit jamais servi, déposez un JSON Schema dans
+`config/schemas/` (sous-dossiers libres) et désignez-le par `"schema": "schemas/….json"`. Il se
+recharge à chaud comme une route ; un schéma invalide est refusé, et les routes qui l'utilisent avec lui
+(`/health` passe en `degraded`).
+
+- JSON Schema 2020-12 par défaut ; `$schema` permet un autre brouillon (draft-07…).
+- Les `$ref` sont **internes** (`#/$defs/…`) : un schéma ne lit ni le réseau ni le disque.
+- Les messages disent **où** (`/0/id`) et **quelle règle** (« champ requis manquant : name »), jamais
+  **quelle valeur** : un fichier déposé peut contenir des données sensibles, les logs n'en reçoivent aucune.
+- `format` n'est qu'une annotation (non vérifié). Une expression `pattern` pathologique reste de la
+  responsabilité de l'auteur du schéma.
+- Modifier un schéma fait juger les fichiers à nouveau : un fichier qui ne respecte pas le nouveau
+  schéma répond 502, sans « dernière version valide » (elle l'était pour l'ancien schéma).
+
+### Transformation et cache
+
+- `transform`, `transform_python` et `inject_data` s'appliquent à un fichier **comme à une réponse
+  amont**, par le même code. Un échec donne une 502 `transform_failed`, jamais le fichier brut. Sans
+  transformation, le fichier est servi **tel que le producteur l'a écrit** (mêmes octets).
+- Le fichier est déjà gardé en mémoire et relu dès qu'il change : un `cache_ttl` seul n'aurait aucun
+  sens et est **refusé**. Avec une transformation, `cache_ttl: 300` garde le **résultat transformé**
+  en mémoire jusqu'à 300 s, et **jamais au-delà d'une nouvelle version du fichier** : le cache ne sert
+  pas de périmé. Utile surtout pour `transform_python`. La réponse porte `X-Gateway-Cache`
+  (`hit`, `miss` ou `shared`) ; modifier la transformation de la route repart d'un résultat neuf.
+
+### Ne pas retélécharger (`ETag`, `304`)
+
+Chaque réponse porte `ETag`, `Last-Modified` (la date du fichier, jamais dans le futur) et
+`Cache-Control: no-cache` : le client garde sa copie mais la revalide à chaque fois, et la gateway
+répond alors `304` sans corps. `If-None-Match` est vérifié en premier. `If-Modified-Since` ne sert
+que pour un fichier servi tel quel : avec une transformation, la date du fichier ne dit pas si la
+transformation a changé, seul l'`ETag` (qui en tient compte) décide. Toucher un fichier sans changer
+son contenu ne change pas son `ETag`.
+
+### Limites à connaître
+
+- **Détection des changements** : un `stat` à chaque requête (taille, date, inode) et une relecture
+  du contenu au plus toutes les `RELOAD_INTERVAL_S` secondes (60 par défaut). Une réécriture *sur
+  place* qui garde la même taille et la même date (à la seconde, sur un disque à date grossière ou un
+  montage réseau) peut donc attendre jusqu'à `RELOAD_INTERVAL_S`. Le remplacement par `mv` est vu tout de suite.
+- **Liens symboliques** : contrôlés à chaque lecture, mais un producteur qui a le droit d'écrire dans
+  `FILES_DIR` et qui joue sur le temps entre le contrôle et la lecture n'est pas arrêté. C'est
+  pourquoi `FILES_DIR` n'est inscriptible que par des producteurs de confiance.
+- **Logs** : ils peuvent citer le chemin d'un élément du fichier (`/0/id`) ou le nom d'un champ,
+  jamais une valeur.
+
+### Dépannage
+
+| Symptôme | Cause probable |
+|---|---|
+| 404 `file_not_found` | Mauvais nom de projet ; fichier absent ; nom caché ou `.tmp` ; lien symbolique sortant. La ligne `request` porte `file`. |
+| 502 `file_invalid` : « illisible (droits ?) » | Droits : fichier en 644, dossiers en 755, lisibles par l'utilisateur 10001. |
+| 502 `file_invalid` : « JSON invalide » | Le producteur a écrit à moitié ou a échoué ; le log `fichier déposé refusé` donne la ligne et la colonne. |
+| 502 `file_invalid` : « trop volumineux » | Fichier au-delà de `MAX_FILE_SIZE_MB`. |
+| 502 `file_invalid` : « non conforme à son schéma » | Le log dit où (`/0/id`) et quelle règle. |
+| Le client reçoit une ancienne version | Cherchez `file_stale` dans la ligne `request`, et `fichier déposé refusé` juste avant. |
+| `/health` : `files.ready: false` | `FILES_DIR` n'existe pas ou n'est pas un dossier (montage manquant ?). |
+
 ## Rechargement à chaud
 
-La gateway surveille `CONFIG_DIR` (`routes/` et `auth/`) : un fichier ajouté, modifié ou supprimé est pris en compte
-après `RELOAD_DEBOUNCE_MS` (300 ms par défaut), sans redémarrage ni coupure.
+La gateway surveille `CONFIG_DIR` (`routes/`, `auth/` et `schemas/`) : un fichier ajouté, modifié ou
+supprimé est pris en compte après `RELOAD_DEBOUNCE_MS` (300 ms par défaut), sans redémarrage ni
+coupure. (Les fichiers déposés dans `FILES_DIR` ne passent pas par là : ils sont relus dès qu'ils
+changent, voir « Fichiers déposés ».)
 
 - Un fichier **invalide est refusé** avec une erreur claire dans les logs ; les autres routes ne
   sont pas touchées. S'il était déjà chargé, **sa dernière version valide reste en service**.
 - Deux routes de même chemin et de même méthode : la seconde (ordre alphabétique) est refusée.
   Deux fichiers de `auth/` de même `name` : idem. Une route dont le fournisseur n'existe pas (ou
-  est refusé) est refusée, et redevient valide dès que le fournisseur arrive.
+  est refusé) est refusée, et redevient valide dès que le fournisseur arrive ; de même pour un
+  `schema` inconnu ou refusé.
 - Un rescan de sécurité tourne toutes les `RELOAD_INTERVAL_S` secondes, au cas où le disque ne
   remonterait pas les événements (NFS…). `WATCH_POLLING=true` force la surveillance par scrutation.
 - `/health` passe en `degraded` (toujours HTTP 200) tant qu'un fichier est refusé :
   `{"status": "degraded", "routes": {"loaded", "errors", "degraded"}, "auth": {"loaded", "errors"},
-  "cache": {"routes", "ready"}}` (`cache.routes` : routes avec `cache_ttl` ; `ready: false` : dossier
-  du cache inutilisable, donc `degraded` si une route en a besoin).
+  "cache": {"routes", "ready"}, "files": {"routes", "ready"}}` (`cache.routes` : routes amont avec
+  `cache_ttl` ; `ready: false` : dossier du cache inutilisable, donc `degraded` si une route en a
+  besoin ; `files.routes` : routes `local_file` ; `ready: false` : `FILES_DIR` n'est pas un dossier,
+  donc `degraded` si une route en a besoin).
 - Les certificats d'entreprise (`CERTS_DIR`) ne sont lus qu'au démarrage.
 
 Pour synchroniser le dossier depuis un autre serveur, écrivez **dans** le dossier existant
@@ -523,10 +674,13 @@ surveillé.
 | `SECRETS_DIR` | `./secrets` (`/code/secrets`) | Dossier des secrets : un fichier par secret. |
 | `APIGW_SECRET_<NOM>` | | Valeur du secret `NOM` si aucun fichier `SECRETS_DIR/NOM` n'existe. |
 | `CERTS_DIR` | `./certs` (`/code/certs`) | CA d'entreprise ajoutées aux certificats système (`.crt`, `.pem`, `.cer`). |
+| `FILES_DIR` | `./files` (`/code/files`) | Fichiers JSON déposés par les producteurs (routes `local_file`), en lecture seule. |
+| `MAX_FILE_SIZE_MB` | `10` | Taille max d'un fichier déposé (1 à 1000). |
+| `FILES_MEMORY_MB` | `256` | Mémoire max des fichiers déposés lus et de leurs réponses transformées gardées (16 à 1 000 000). |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`. |
 | `WATCH_POLLING` | `false` | Surveillance par scrutation (montages sans événements). |
 | `RELOAD_DEBOUNCE_MS` | `300` | Attente après le dernier événement avant de recharger. |
-| `RELOAD_INTERVAL_S` | `60` | Rescan de sécurité. |
+| `RELOAD_INTERVAL_S` | `60` | Rescan de sécurité de la configuration, et relecture périodique du contenu des fichiers déposés. |
 | `MAX_BODY_MB` | `5` | Taille max du corps envoyé par un client. |
 | `MAX_UPSTREAM_MB` | `50` | Taille max d'une réponse amont (toutes pages d'une pagination comprises). |
 | `CACHE_DIR` | `./cache` (`/code/cache`) | Dossier du cache disque (en écriture). |
@@ -552,6 +706,9 @@ après un 401), `error` (code de l'erreur renvoyée), `auth_reason` (pourquoi le
 être obtenu), `cache` (`hit`, `miss`, `shared`) et `cache_age_s`, `pages` (pagination), `partial`
 (pourquoi une pagination a été interrompue), `retries` (nouvelles tentatives faites),
 `transform` (`ok` ou `failed`), `transform_ms` et `transform_reason` (pourquoi elle a échoué).
+Pour un fichier déposé : `file` (chemin relatif à `FILES_DIR`), `file_version` (12 premiers
+caractères du SHA-256), `file_stale` (pourquoi la dernière version valide est servie à la place de
+la plus récente), `not_modified` (réponse 304) et `cache` pour un résultat transformé gardé.
 
 La query string n'est jamais loggée. Tout secret connu de la gateway est masqué (`***`) dans
 tous les champs de tous les logs, exceptions comprises.
@@ -562,14 +719,15 @@ tous les champs de tous les logs, exceptions comprises.
 apigw/            le code (≈ 20 modules courts)
   app.py            assemblage Starlette, lifespan
   gateway.py        le chemin d'une requête : route → contrôle d'accès → jeton → amont → réponse
-  config.py         rechargement à chaud (routes/ et auth/), assemblage routes ↔ fournisseurs
+  config.py         rechargement à chaud (routes/, auth/, schemas/), assemblage routes ↔ fournisseurs ↔ schémas
   loaders.py        un fichier JSON → une Route ou un AuthConfig, avec tous les contrôles
-  schema.py         validation JSON Schema, messages en français sans valeur citée
+  schema.py         validation JSON Schema (configuration et fichiers déposés), messages sans valeur citée
   auth_upstream.py  fournisseurs d'authentification amont, jeton en mémoire, renouvellement
   routes.py         route, correspondance des chemins, paramètres sûrs
   proxy.py          appel amont, liste blanche d'en-têtes, TLS d'entreprise, Retry-After
   upstream.py       l'appel amont complet : jeton, nouvelles tentatives, pagination, limites de débit
   cache.py          cache disque (entrées, nettoyage) et regroupement des demandes identiques
+  files.py          fichiers déposés : lecture sûre, dernière version valide, mémoire bornée, ETag
   pagination.py     les quatre méthodes de pagination, agrégation, interruption
   ratelimit.py      avertissement quand le quota amont s'épuise
   dotted.py         notation pointée sur du JSON
@@ -583,6 +741,7 @@ apigw/            le code (≈ 20 modules courts)
   logs.py settings.py errors.py
   schemas/          JSON Schema des fichiers de configuration
 config/           exemple de dépôt de routes, prêt à être sorti dans son propre dépôt Git
+files/            fichiers déposés par les producteurs (vide dans le dépôt)
 tests/            pytest (aucun accès réseau : l'amont est simulé avec respx)
 Dockerfile  docker-compose.yml  .env.example
 .github/workflows/ci.yml
@@ -592,7 +751,7 @@ Dockerfile  docker-compose.yml  .env.example
 
 ```bash
 pip install -e ".[dev]"
-pytest              # ≈ 825 tests, une quinzaine de secondes
+pytest              # ≈ 1 170 tests, une vingtaine de secondes
 ruff check . && ruff format --check .
 ```
 
@@ -605,6 +764,6 @@ ruff check . && ruff format --check .
 | 3 | Authentification amont : `bearer`, `basic`, `api_key`, `token_exchange` (2 étapes) | ✅ |
 | 4 | Cache disque, pagination, retries, limites de débit amont | ✅ |
 | 5 | Transformation : JMESPath, `inject_data`, Python facultatif et isolé | ✅ |
-| 6 | Fichiers JSON déposés (`local_file`) | à venir |
+| 6 | Fichiers JSON déposés (`local_file`), schémas de validation, `ETag`/304 | ✅ |
 | 7 | Clés clients, administration | à venir |
 | 8 | Déploiement Ansible, guides, sécurité | à venir |

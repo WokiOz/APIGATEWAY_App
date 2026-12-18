@@ -1,6 +1,7 @@
 """Outils de test : un environnement de dossiers temporaires et une gateway en mémoire."""
 
 import json
+import os
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +21,7 @@ def logged(caplog) -> str:
 
 
 class Env:
-    """Dossiers d'une instance de test : config/routes, certs."""
+    """Dossiers d'une instance de test : config/routes, certs, secrets, files."""
 
     def __init__(self, root: Path) -> None:
         self.root = root
@@ -28,9 +29,11 @@ class Env:
         self.certs = root / "certs"
         self.secrets = root / "secrets"
         self.cache = root / "cache"
+        self.files = root / "files"
         (self.config / "routes").mkdir(parents=True)
         self.certs.mkdir()
         self.secrets.mkdir()
+        self.files.mkdir()
 
     def settings(self, **overrides) -> Settings:
         values = {
@@ -38,6 +41,7 @@ class Env:
             "certs_dir": self.certs,
             "secrets_dir": self.secrets,
             "cache_dir": self.cache,
+            "files_dir": self.files,
             **overrides,
         }
         return Settings(**values)
@@ -68,6 +72,35 @@ class Env:
         }
         doc = {key: value for key, value in doc.items() if value is not None}
         return self.raw(f"routes/{name}.json", json.dumps(doc))
+
+    def file_route(self, name: str, local_file: str, **fields) -> Path:
+        """Écrit routes/<name>.json : une route `local_file`. Publique par défaut."""
+        doc = {"path": f"/{name}", "local_file": local_file, "public": True, **fields}
+        doc = {key: value for key, value in doc.items() if value is not None}
+        return self.raw(f"routes/{name}.json", json.dumps(doc))
+
+    def schema(self, name: str, doc: object) -> Path:
+        """Écrit schemas/<name> (un JSON Schema pour les fichiers déposés)."""
+        return self.raw(f"schemas/{name}", json.dumps(doc))
+
+    def drop(self, rel: str, content: object, *, atomic: bool = True) -> Path:
+        """Dépose un fichier sous files/ comme le ferait un producteur : on écrit un `.tmp` puis
+        on renomme (le contenu n'est jamais vu à moitié écrit). `atomic=False` : écriture sur
+        place, le fichier garde son identité (inode)."""
+        path = self.files / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = (
+            content
+            if isinstance(content, bytes)
+            else (content.encode() if isinstance(content, str) else json.dumps(content).encode())
+        )
+        if atomic:
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        else:
+            path.write_bytes(data)
+        return path
 
 
 @dataclass

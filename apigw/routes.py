@@ -51,6 +51,10 @@ AFTER_FETCH_FIELDS = frozenset(
     {"transform", "transform_python", "transform_timeout", "inject_data", "description", "$schema"}
 )
 
+# Ce qui fait la forme de la réponse : le même fichier, passé par la même transformation, donne
+# toujours les mêmes octets. Sert d'empreinte (ETag) aux routes `local_file`.
+SHAPE_FIELDS = frozenset({"transform", "transform_python", "inject_data"})
+
 
 @dataclass(frozen=True)
 class Route:
@@ -58,7 +62,7 @@ class Route:
     file: str  # chemin relatif à CONFIG_DIR (ex. "routes/github/repos.json")
     path: str
     methods: tuple[str, ...]
-    upstream: str
+    upstream: str | None  # None : route `local_file`
     upstream_method: str | None
     upstream_body: Any
     headers: Mapping[str, str]
@@ -78,6 +82,8 @@ class Route:
     retries: int | None = None  # nouvelles tentatives ; None : valeur par défaut (méthodes sûres)
     pagination: Pagination | None = None
     transform: Transform | None = None  # remodelage de la réponse JSON avant de la renvoyer
+    local_file: str | None = None  # fichier déposé sous FILES_DIR ({param} permis) ; sans upstream
+    schema: str | None = None  # JSON Schema (config/schemas/) que doit respecter le fichier
 
     @cached_property
     def digest(self) -> str:
@@ -88,6 +94,11 @@ class Route:
     def upstream_definition(self) -> dict[str, Any]:
         """La définition sans ce qui n'agit qu'après l'appel (transformation, description)."""
         return {k: v for k, v in self.definition.items() if k not in AFTER_FETCH_FIELDS}
+
+    @cached_property
+    def shape_digest(self) -> str:
+        """Empreinte de ce qui fait la forme de la réponse (transformation, ajouts)."""
+        return _fingerprint({k: v for k, v in self.definition.items() if k in SHAPE_FIELDS})
 
     @cached_property
     def fetch_digest(self) -> str:

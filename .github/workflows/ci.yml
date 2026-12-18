@@ -68,11 +68,26 @@ jobs:
           test "$(curl -fsS http://127.0.0.1:18008/jm)" = '["Tous","T_x"]'
           test "$(curl -fsS http://127.0.0.1:18008/py)" = '["T_x"]'  # processus isolé, utilisateur 10001, rootfs en lecture seule
 
+      - name: Fichiers déposés dans le conteneur durci (lecture seule, dépôt atomique, 304)
+        run: |
+          mkdir -p smoke/files smoke/config3/routes
+          chmod 755 smoke/files
+          echo '{"path":"/files/{project}","local_file":"{project}/export.json","public":true}' > smoke/config3/routes/f.json
+          docker run -d --name gw3 --network host -e PORT=18009 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$PWD/smoke/config3:/code/config:ro" -v "$PWD/smoke/files:/code/files:ro" \
+            -v apigw-smoke-cache3:/code/cache apigw:smoke
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18009/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18009/health | grep -q '"files":{"routes":1,"ready":true}'
+          sh scripts/smoke-files.sh http://127.0.0.1:18009 smoke/files
+          docker logs gw3 2>&1 | grep -q 'fichier déposé refusé'  # le dépôt invalide a été signalé
+
       - name: Logs des conteneurs (en cas d'échec)
         if: failure()
         run: |
           docker logs gw || true
           docker logs gw2 || true
+          docker logs gw3 || true
 
       - name: Connexion à ghcr.io
         if: github.event_name == 'push'

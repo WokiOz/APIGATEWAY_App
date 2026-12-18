@@ -1,0 +1,6 @@
+{
+  "description": "Export des jobs d'un projet Rundeck, tel que le job « export » du projet le dépose dans files/rundeck/<projet>/export.json. Servi tel quel ; un fichier qui ne respecte pas le schéma n'est jamais servi (la version précédente reste en service).",
+  "path": "/rundeck/{project}/export",
+  "local_file": "rundeck/{project}/export.json",
+  "schema": "schemas/rundeck-export.schema.json"
+}

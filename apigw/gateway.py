@@ -8,7 +8,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import httpx
@@ -21,9 +21,11 @@ from .auth_upstream import AuthError, AuthManager
 from .cache import SWEEP_EVERY_S, DiskCache, SingleFlight, make_key
 from .config import ConfigManager, Snapshot
 from .errors import GatewayError
+from .files import FileStore, Served, etag_for, http_date, is_not_modified
 from .proxy import HttpClients, UpstreamRequest, UpstreamResponse, build_request, to_response
-from .routes import Route, clean_params
+from .routes import Route, clean_params, substitute
 from .sandbox import PythonRunner
+from .schema import FileSchema
 from .secrets import (
     EnvSecrets,
     FileSecrets,
@@ -63,6 +65,12 @@ class Gateway:
         self.upstream = Upstream(self.http, self.auth, max_bytes=settings.max_upstream_mb * MB)
         self.cache = DiskCache(settings.cache_dir, settings.cache_max_mb * MB)
         self.flights = SingleFlight()
+        self.files = FileStore(
+            settings.files_dir,
+            max_bytes=settings.max_file_mb * MB,
+            memory_bytes=settings.files_memory_mb * MB,
+            recheck_s=settings.reload_interval_s,
+        )
         self.python = (
             PythonRunner(memory_mb=settings.python_transform_mb)
             if settings.allow_python_transform
@@ -126,8 +134,10 @@ class Gateway:
                 await asyncio.to_thread(self.cache.purge, route_id)
 
     async def purge_cache(self, route_id: str | None = None) -> int:
-        """Vide le cache d'une route, ou tout le cache. Renvoie le nombre d'entrées supprimées."""
-        return await asyncio.to_thread(self.cache.purge, route_id) if self.cache.ready else 0
+        """Vide le cache d'une route, ou tout le cache (réponses amont gardées sur disque et
+        réponses de fichiers transformées gardées en mémoire). Renvoie le nombre d'entrées."""
+        removed = await asyncio.to_thread(self.cache.purge, route_id) if self.cache.ready else 0
+        return removed + self.files.purge(route_id)
 
     async def _sweep_loop(self) -> None:
         """Nettoie le cache : au démarrage, puis chaque minute ou dès que le budget déborde."""
@@ -204,9 +214,10 @@ class Gateway:
         self, request: Request, fields: dict[str, Any], request_id: str
     ) -> Response:
         method = "GET" if request.method == "HEAD" else request.method
+        snapshot = self.config.snapshot  # lu une fois : routes et schémas viennent du même état
         # scope["path"] est le chemin décodé tel que reçu ; request.url.path, lui, passe par
         # urlsplit qui supprime silencieusement les sauts de ligne.
-        match = self.config.snapshot.routes.match(method, request.scope["path"])
+        match = snapshot.routes.match(method, request.scope["path"])
         route = match.route
 
         # Fermé par défaut : sans clé valide, même une route inconnue répond 401 (pas
@@ -222,6 +233,10 @@ class Gateway:
 
         fields["route"] = route.id
         params = clean_params(match.params)
+        if route.local_file is not None:
+            return await self._serve_file(
+                request, route, params, snapshot.schemas, fields, request_id
+            )
         body = await self._read_body(request) if method in BODY_METHODS else b""
         prepared = build_request(
             route,
@@ -245,6 +260,87 @@ class Gateway:
         if route.transform and 200 <= response.status < 300:
             response = await self._reshape(route, response, request_id, fields)
         return to_response(response, extra)
+
+    # ------------------------------------------------------------------------ fichiers déposés
+
+    async def _serve_file(
+        self,
+        request: Request,
+        route: Route,
+        params: dict[str, str],
+        schemas: Mapping[str, FileSchema],
+        fields: dict[str, Any],
+        request_id: str,
+    ) -> Response:
+        """Une route `local_file` : le fichier déposé (relu dès qu'il change), éventuellement
+        transformé, avec de quoi ne pas le retélécharger (ETag, Last-Modified, 304)."""
+        assert route.local_file is not None
+        rel = substitute(route.local_file, params)
+        schema = None
+        if route.schema:
+            schema = schemas.get(route.schema)
+            if schema is None:  # le schéma vient d'être retiré : la route l'est aussi, à l'instant
+                raise GatewayError(
+                    503,
+                    "config_unavailable",
+                    "Configuration en cours de rechargement : réessayez.",
+                    {"Retry-After": "1"},
+                )
+        fields["file"] = rel
+        served = await self.files.get(rel, schema)
+        file = served.file
+        fields["file_version"] = file.digest[:12]
+        if served.stale:  # une version plus récente est refusée : on sert la dernière valide
+            fields["file_stale"] = served.stale
+        etag = etag_for(file.digest, route.shape_digest)
+        modified = min(file.mtime, time.time())  # jamais dans le futur (horloges décalées)
+        headers = {"ETag": etag, "Last-Modified": http_date(modified), "Cache-Control": "no-cache"}
+        # `Last-Modified` dit quand les données ont changé, pas quand la transformation de la
+        # route a changé : avec une transformation, seul l'ETag (qui en tient compte) décide d'un
+        # 304.
+        if is_not_modified(request.headers, etag, None if route.transform else modified):
+            fields["not_modified"] = True
+            return Response(status_code=304, headers=headers)
+        response = UpstreamResponse(
+            200, httpx.Headers({"content-type": "application/json"}), file.body
+        )
+        if route.transform:
+            response = await self._shape_file(route, served, response, request_id, fields)
+        if "cache" in fields:
+            headers["x-gateway-cache"] = fields["cache"]
+        return to_response(response, headers)
+
+    async def _shape_file(
+        self,
+        route: Route,
+        served: Served,
+        response: UpstreamResponse,
+        request_id: str,
+        fields: dict[str, Any],
+    ) -> UpstreamResponse:
+        """La transformation d'un fichier est celle d'une réponse amont (`_reshape`). Avec
+        `cache_ttl`, la réponse transformée est gardée en mémoire tant que le fichier garde la
+        même version : on ne refait pas le travail, et on ne sert jamais du périmé."""
+        if not route.cache_ttl:
+            return await self._reshape(route, response, request_id, fields)
+        cached = self.files.cached_output(served, route.id, route.shape_digest)
+        if cached is not None:
+            fields["cache"] = "hit"
+            return UpstreamResponse(
+                200, httpx.Headers({"content-type": "application/json"}), cached
+            )
+
+        async def compute() -> UpstreamResponse:
+            shaped = await self._reshape(route, response, request_id, fields)
+            self.files.cache_output(
+                served, route.id, route.shape_digest, shaped.body, route.cache_ttl
+            )
+            return shaped
+
+        key = make_key("file", route.id, route.shape_digest, served.file.rel, served.file.digest)
+        shaped, leader = await self.flights.run(key, compute)
+        fields["cache"] = "miss" if leader else "shared"
+        return shaped
 
     async def _reshape(
         self, route: Route, response: UpstreamResponse, request_id: str, fields: dict[str, Any]
@@ -357,10 +453,17 @@ class Gateway:
         snapshot = self.config.snapshot
         degraded = sum(1 for route in snapshot.routes if self.config.missing_secrets(route))
         auth_errors = sum(1 for e in snapshot.errors if e.file.startswith("auth/"))
-        cached_routes = sum(1 for route in snapshot.routes if route.cache_ttl)
+        cached_routes = sum(1 for route in snapshot.routes if route.cache_ttl and route.upstream)
+        file_routes = sum(1 for route in snapshot.routes if route.local_file)
+        files_ready = self.files.ready
         if not self.config.available:
             status, code = "error", 503
-        elif snapshot.errors or degraded or (cached_routes and not self.cache.ready):
+        elif (
+            snapshot.errors
+            or degraded
+            or (cached_routes and not self.cache.ready)
+            or (file_routes and not files_ready)
+        ):
             status, code = "degraded", 200
         else:
             status, code = "ok", 200
@@ -374,6 +477,7 @@ class Gateway:
             },
             "auth": {"loaded": len(snapshot.auth), "errors": auth_errors},
             "cache": {"routes": cached_routes, "ready": self.cache.ready},
+            "files": {"routes": file_routes, "ready": files_ready},
         }
         return JSONResponse(body, status_code=code)
 

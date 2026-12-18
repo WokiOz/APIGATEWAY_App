@@ -6,7 +6,8 @@ toute modification passe par une pull request relue, puis est déployée sans re
 ```
 config/
 ├── routes/        une route = un fichier JSON (sous-dossiers libres, ex. routes/github/…)
-└── auth/          un fournisseur d'authentification amont = un fichier JSON (facultatif)
+├── auth/          un fournisseur d'authentification amont = un fichier JSON (facultatif)
+└── schemas/       un JSON Schema par sorte de fichier déposé (facultatif)
 ```
 
 Le nom du fichier (sans `.json`) est l'identifiant de la route : `routes/github/rate-limit.json`
@@ -65,6 +66,33 @@ Une transformation qui échoue (réponse qui n'est pas du JSON, résultat `null`
 la transformation prend effet tout de suite, sans vider le cache.
 
 Exemple : `routes/github/org-teams.json`.
+
+## Exposer un fichier déposé
+
+Une route peut servir un fichier JSON déposé sur le serveur (dossier `files/`, par exemple par un
+job Rundeck) au lieu d'appeler une API. `local_file` remplace `upstream` ; `schema` (facultatif)
+désigne un fichier de `schemas/` que le contenu doit respecter :
+
+```json
+{
+  "path": "/rundeck/{project}/export",
+  "local_file": "rundeck/{project}/export.json",
+  "schema": "schemas/rundeck-export.schema.json"
+}
+```
+
+- `{project}` est un paramètre du chemin ; le nom du fichier est toujours construit par la route,
+  jamais par le client. Seuls les fichiers désignés par une route sont exposés.
+- `transform`, `transform_python` et `inject_data` s'appliquent comme pour une API. `cache_ttl`
+  n'est accepté qu'avec l'un d'eux (il garde le résultat transformé, jamais au-delà d'une nouvelle
+  version du fichier).
+- Les champs réservés à un appel amont (`headers`, `auth`, `retries`, `pagination`…) sont refusés.
+- Un fichier qui change est repris tout de suite. S'il devient invalide (JSON coupé, schéma non
+  respecté), la dernière version valide reste servie et l'erreur est dans les logs.
+
+Exemples : `routes/rundeck/export.json` (fichier tel quel, avec schéma) et `routes/rundeck/jobs.json`
+(menu `[{name, value}]` tiré du même fichier). Le dépôt de code explique comment déposer un fichier
+sans risque (écriture atomique) dans « Fichiers déposés ».
 
 Valider ce dossier avant de le pousser :
 

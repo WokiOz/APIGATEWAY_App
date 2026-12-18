@@ -1,0 +1,11 @@
+{
+  "description": "Menu des jobs d'un projet Rundeck : [{name, value}] triée par nom, avec l'option « Tous » en tête. Même fichier que rundeck/export. Le résultat est gardé 5 minutes au plus et jamais au-delà d'un nouveau dépôt du fichier.",
+  "path": "/rundeck/{project}/jobs",
+  "local_file": "rundeck/{project}/export.json",
+  "schema": "schemas/rundeck-export.schema.json",
+  "cache_ttl": 300,
+  "transform": "sort_by(@, &name)[*].{name: name, value: name}",
+  "inject_data": {
+    "prepend": [{ "name": "Tous", "value": "" }]
+  }
+}
