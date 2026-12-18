@@ -7,13 +7,30 @@ Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Aut
 - Code (ce dépôt) et configuration (`config/`, destinée à son propre dépôt Git) sont séparés.
 - Sécurisé par défaut : toute route exige une clé d'API (`X-API-Key`), sauf `"public": true`.
 - Les secrets ne sont jamais dans le dépôt ni dans les logs.
+- Déploiement automatisé : playbook Ansible, et workflows GitHub qui valident la configuration à chaque
+  pull request puis la copient sur le serveur à chaque fusion, sans redémarrage.
 
-> **État d'avancement** — livraison par lots, un commit par lot (voir la fin de ce document).
+> **État d'avancement** — livré par lots, un commit par lot (voir la fin de ce document).
 > Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets,
 > authentification amont (dont l'auth en 2 étapes), cache disque, pagination automatique,
 > nouvelles tentatives, surveillance des limites de débit, transformation des réponses
 > (JMESPath, `inject_data`, Python facultatif), fichiers JSON déposés (`local_file`), clés d'API
-> par consommateur et administration (`/_admin`).
+> par consommateur et administration (`/_admin`), déploiement Ansible et workflows GitHub, guides
+> et page sécurité.
+
+## Documentation
+
+| Pour… | Lisez |
+|---|---|
+| Installer et lancer la gateway | [Démarrage rapide](#démarrage-rapide) |
+| **Ajouter une route**, de la pull request à la production | [docs/ajouter-une-route.md](docs/ajouter-une-route.md) |
+| Configurer l'authentification vers GitHub, Aria, Rundeck… | [docs/fournisseurs-auth.md](docs/fournisseurs-auth.md) |
+| Exposer un fichier déposé par un job | [docs/fichiers-deposes.md](docs/fichiers-deposes.md) |
+| Sécuriser la gateway et la mettre en production | [docs/securite.md](docs/securite.md) |
+| Déployer sur un serveur (conteneur, Ansible, GitHub Actions) | [docs/deploiement.md](docs/deploiement.md) |
+| Mettre en place le dépôt de configuration (workflows, secrets GitHub) | [deployment/routes-repo/README.md](deployment/routes-repo/README.md) |
+| Lancer le playbook Ansible à la main, ses variables | [deployment/README.md](deployment/README.md) |
+| Les formats des fichiers de configuration, des exemples | [config/README.md](config/README.md) et les sections de ce document |
 
 ## Démarrage rapide
 
@@ -836,6 +853,10 @@ surveillé.
 `.env.example` les liste toutes. Les variables d'environnement standard `HTTPS_PROXY` / `NO_PROXY`
 sont respectées pour les appels vers l'amont.
 
+Le `docker-compose.yml` lit en plus deux variables qui ne concernent pas l'application :
+`APIGW_IMAGE_TAG` (la version de l'image : `latest`, `main`, `1.2.3`) et `APIGW_MOUNT_OPTS` (`,z` :
+options de montage d'un serveur où SELinux est actif).
+
 ## Logs
 
 Une ligne JSON par événement sur la sortie standard. Chaque requête produit une ligne `request` :
@@ -889,19 +910,31 @@ apigw/            le code (≈ 20 modules courts)
   logs.py settings.py errors.py
   schemas/          JSON Schema des fichiers de configuration
 config/           exemple de dépôt de routes, prêt à être sorti dans son propre dépôt Git
+docs/             guides : ajouter une route, fournisseurs d'authentification, fichiers déposés, sécurité, déploiement
+deployment/       ansible/ (playbook et rôle) et routes-repo/ (modèle du dépôt de configuration : workflows, scripts, README)
+scripts/          scripts de la CI
 files/            fichiers déposés par les producteurs (vide dans le dépôt)
 tests/            pytest (aucun accès réseau : l'amont est simulé avec respx)
-Dockerfile  docker-compose.yml  .env.example
-.github/workflows/ci.yml
+Dockerfile  docker-compose.yml  .env.example  .yamllint.yml
+.github/workflows/
+  ci.yml              lint, tests, contrôle des fichiers de déploiement, image conteneur
+  validate-config.yml workflow réutilisable : valide un dépôt de configuration avec la gateway elle-même
 ```
 
 ## Tests
 
 ```bash
 pip install -e ".[dev]"
-pytest              # ≈ 1 500 tests, une trentaine de secondes
+pytest              # ≈ 1 800 tests, une quarantaine de secondes
 ruff check . && ruff format --check .
 ```
+
+Les tests couvrent aussi les fichiers de déploiement : les scripts du dépôt de routes sont essayés
+pour de vrai (rsync local, faux `ssh`, faux `/health`), les workflows et le rôle Ansible sont vérifiés
+dans leur cohérence (chaque variable lue est définie et documentée), et chaque exemple des guides
+est chargé par la gateway. Ils ne demandent ni Docker ni Podman (ceux des scripts sont ignorés si
+`rsync`, `curl` ou `ssh-keygen` manquent). La CI lance en plus `yamllint`, `actionlint`, `shellcheck`
+et `ansible-lint`, puis construit l'image et la fait tourner.
 
 ## Feuille de route
 
@@ -914,4 +947,4 @@ ruff check . && ruff format --check .
 | 5 | Transformation : JMESPath, `inject_data`, Python facultatif et isolé | ✅ |
 | 6 | Fichiers JSON déposés (`local_file`), schémas de validation, `ETag`/304 | ✅ |
 | 7 | Clés d'API par consommateur (401/403), administration (`/_admin`), `/health` complet | ✅ |
-| 8 | Déploiement Ansible, guides, sécurité | à venir |
+| 8 | Déploiement : playbook Ansible, workflows GitHub (validation, copie de la configuration sans redémarrage, pile), guides, page sécurité | ✅ |

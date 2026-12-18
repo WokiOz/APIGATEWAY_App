@@ -1,0 +1,32 @@
+---
+# Réglages de la pile, pour le workflow « Déployer la pile ». AUCUN secret ici : ils sont des
+# secrets GitHub nommés APIGW_SECRET_<NOM> (voir le README).
+# Ce que règlent déjà les variables du dépôt (APIGW_DEPLOY_DIR, APIGW_PORT, APIGW_GATEWAY_REF,
+# APIGW_ALLOW_PYTHON_TRANSFORM) ne se met pas ici : elles l'emportent.
+
+apigw_log_level: INFO
+
+# Autres réglages de la gateway (voir .env.example de son dépôt), par exemple :
+# apigw_env:
+#   CACHE_MAX_MB: 1000
+#   MAX_FILE_SIZE_MB: 20
+
+# Moteur de conteneurs : docker (par défaut) ou podman (en root).
+# apigw_engine: docker
+
+# Serveur avec SELinux actif (Podman sur RHEL, Fedora...).
+# apigw_selinux: true
+
+# Connexion directe en root : pas de sudo à utiliser (par défaut, le playbook passe root avec sudo).
+# apigw_become: false
+
+# Fichiers déposés : qui peut écrire dans files/ (ex. un groupe « rundeck » et le mode 2775).
+# apigw_files_group: rundeck
+# apigw_files_mode: "2775"
+
+# Image privée sur ghcr.io : le compte ici, le jeton (droit read:packages) dans le secret
+# APIGW_REGISTRY_PASSWORD.
+# apigw_registry_user: mon-compte
+
+# Certificats d'entreprise publics (*.crt, *.pem, *.cer) : placez-les dans certs/ de ce dépôt.
+# apigw_certs_src: "{{ lookup('env', 'GITHUB_WORKSPACE') }}/certs"

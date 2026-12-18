@@ -1,0 +1,14 @@
+---
+# Déploie l'API gateway sur un serveur : dossiers, docker-compose.yml, .env, certificats et
+# secrets, puis démarre la pile et attend que l'application réponde (port 18007 par défaut).
+#
+#   ansible-playbook -i inventory.yml -e @vars.yml -e apigw_secrets_src=/chemin/secrets deploy.yml
+#
+# Aucune valeur secrète ici ni dans le dépôt : les secrets sont des fichiers (un par secret) dans
+# le dossier `apigw_secrets_src` de la machine qui lance Ansible. Voir deployment/README.md.
+- name: Déployer l'API gateway
+  hosts: apigw
+  become: "{{ apigw_become | default(true) }}"
+  gather_facts: false
+  roles:
+    - apigw

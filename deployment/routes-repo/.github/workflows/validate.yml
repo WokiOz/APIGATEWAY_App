@@ -1,0 +1,23 @@
+name: Valider la configuration
+
+# Sur chaque pull request, la gateway elle-même valide la configuration : JSON valide, JSON Schemas,
+# références entre fichiers, routes en double. Une configuration refusée ici l'aurait été par la
+# gateway en production. Rendez ce contrôle obligatoire pour la branche main (Settings > Branches).
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    # Remplacez @main par un tag de version (ex. @v1.0.0) pour figer le workflow de validation, et
+    # donnez ce même tag à la variable de dépôt APIGW_GATEWAY_REF.
+    uses: WokiOz/APIGATEWAY_App/.github/workflows/validate-config.yml@main
+    with:
+      gateway_ref: ${{ vars.APIGW_GATEWAY_REF || 'main' }}
+      allow_python_transform: ${{ vars.APIGW_ALLOW_PYTHON_TRANSFORM == 'true' }}
+    secrets:
+      gateway_token: ${{ secrets.APIGW_GATEWAY_TOKEN }} # seulement si le dépôt de la gateway est privé

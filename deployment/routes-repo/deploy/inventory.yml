@@ -1,0 +1,18 @@
+---
+# Inventaire Ansible du workflow « Déployer la pile ». Les valeurs viennent de l'environnement du
+# job (variables de dépôt APIGW_DEPLOY_*, puis deploy/prepare-ssh.sh) : rien à modifier ici.
+# Pour lancer le playbook à la main, exportez les mêmes variables (voir le README).
+all:
+  children:
+    apigw:
+      hosts:
+        gateway:
+          ansible_host: "{{ lookup('env', 'DEPLOY_HOST') }}"
+          ansible_user: "{{ lookup('env', 'DEPLOY_USER') }}"
+          ansible_port: "{{ lookup('env', 'SSH_PORT') or 22 }}"
+          ansible_ssh_private_key_file: "{{ lookup('env', 'DEPLOY_SSH_KEY_FILE') }}"
+          # Le serveur est reconnu à son empreinte (variable APIGW_DEPLOY_KNOWN_HOSTS), jamais « sur parole ».
+          ansible_ssh_common_args: >-
+            -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes
+            -o UserKnownHostsFile={{ lookup('env', 'DEPLOY_KNOWN_HOSTS_FILE') }}
+          ansible_python_interpreter: auto_silent
