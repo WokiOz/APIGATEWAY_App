@@ -5,22 +5,28 @@ Point d'entrée unique, pour usage interne, vers des API amont (GitHub, Aria Aut
 
 - Python 3.12+, 6 dépendances : Starlette, uvicorn, httpx, watchfiles, jsonschema, jmespath. Pas de base de données.
 - Code (ce dépôt) et configuration (`config/`, destinée à son propre dépôt Git) sont séparés.
-- Sécurisé par défaut : toute route exige une authentification, sauf `"public": true`.
+- Sécurisé par défaut : toute route exige une clé d'API (`X-API-Key`), sauf `"public": true`.
 - Les secrets ne sont jamais dans le dépôt ni dans les logs.
 
 > **État d'avancement** — livraison par lots, un commit par lot (voir la fin de ce document).
 > Disponible : socle, routes, proxy, rechargement à chaud, logs, `/health`, conteneur, CI, secrets,
 > authentification amont (dont l'auth en 2 étapes), cache disque, pagination automatique,
 > nouvelles tentatives, surveillance des limites de débit, transformation des réponses
-> (JMESPath, `inject_data`, Python facultatif) et fichiers JSON déposés (`local_file`).
+> (JMESPath, `inject_data`, Python facultatif), fichiers JSON déposés (`local_file`), clés d'API
+> par consommateur et administration (`/_admin`).
 
 ## Démarrage rapide
 
 ### Avec un conteneur (Docker ou Podman)
 
 ```bash
+mkdir -p secrets
+openssl rand -hex 32 > secrets/CLIENT_RUNDECK_KEY   # la clé du consommateur « rundeck » (config/clients/)
+openssl rand -hex 32 > secrets/ADMIN_KEY            # la clé d'administration (facultative)
+sudo chown 10001 secrets/* && chmod 400 secrets/*   # lisibles par l'utilisateur du conteneur
 docker compose up -d
 curl http://localhost:18007/health
+curl -H "X-API-Key: $(sudo cat secrets/CLIENT_RUNDECK_KEY)" http://localhost:18007/github/rate-limit
 ```
 
 `podman-compose up -d` fonctionne de la même façon. L'application écoute sur le port **18007**
@@ -64,8 +70,9 @@ Créez `config/routes/github/org-repos.json` (le nom du fichier est l'identifian
 s'authentifie, et ne contient aucun secret.
 
 Quelques secondes après l'enregistrement, la route est en ligne. Elle n'est pas publique : un appel
-sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une route ouverte, ajoutez
-`"public": true`.
+sans clé reçoit **401**, et seuls les consommateurs dont la liste `routes` la couvre (voir
+[Sécurité des appels entrants](#sécurité-des-appels-entrants)) peuvent l'appeler. Pour une route
+ouverte à tous, ajoutez `"public": true`.
 
 | Champ | Défaut | Rôle |
 |---|---|---|
@@ -80,7 +87,7 @@ sans clé reçoit **401** (les clés clients arrivent avec le Lot 7). Pour une r
 | `forward_headers` | `[]` | En-têtes du client autorisés en plus de `Accept`, `Content-Type`, `User-Agent`, `Accept-Language`. |
 | `forward_query` | `[]` | Paramètres de requête du client autorisés à passer (aucun par défaut). |
 | `auth` | aucune | Nom d'un fournisseur de `config/auth/` : il ajoute le jeton à chaque appel amont. |
-| `public` | `false` | `true` : route ouverte, sans clé. |
+| `public` | `false` | `true` : route ouverte à tous, sans clé `X-API-Key`. |
 | `timeout` | `30` | Secondes, pour chaque appel amont. |
 | `cache_ttl` | aucun | Garde la réponse amont ce nombre de secondes (1 à 604 800), voir « Cache ». Avec `local_file` : seulement si la route transforme. |
 | `cache_errors` | `false` | Garde aussi les erreurs 4xx/5xx (jamais le 401). Demande `cache_ttl`. |
@@ -108,6 +115,8 @@ tout champ inconnu est refusé, pour qu'une faute de frappe ne passe jamais inap
 - **Erreurs** : JSON `{"error", "message", "request_id"}`. Un 401 de l'amont devient un 502
   (c'est la gateway qui est refusée, pas le client) ; timeout → 504 ; amont injoignable → 502.
 - **Pas d'énumération** : sans clé valide, une route inconnue répond 401 comme une route protégée.
+- **Clés** : la clé du consommateur (`X-API-Key`) et celle de l'administration ne sont jamais
+  transmises à l'amont, ni écrites dans les logs.
 
 ## Secrets
 
@@ -157,6 +166,133 @@ curl -X POST 'https://api.example/orgs/acme?api_key=***' -H 'authorization: ***'
 Les valeurs sont masquées deux fois : par le nom (`Authorization`, `password`, `token`… toujours
 remplacés) et par la valeur (tout secret connu). Rien de tout cela n'est jamais renvoyé au
 client. Les logs de debug sont de niveau `INFO` : ils exigent `LOG_LEVEL` ≤ `INFO`.
+
+## Sécurité des appels entrants
+
+Toute route est **fermée par défaut** : sans clé d'API valide la réponse est **401**, y compris
+pour un chemin qui n'existe pas (impossible de deviner les routes). Seule une route
+`"public": true` s'ouvre sans clé. Chaque consommateur (Rundeck, un job CI, un portail…) a **sa
+propre clé** et la liste des chemins qu'il peut appeler : un fichier de `config/clients/`.
+
+```json
+{
+  "name": "rundeck",
+  "description": "Jobs Rundeck : routes GitHub et Rundeck.",
+  "key": "${secret:CLIENT_RUNDECK_KEY}",
+  "routes": ["/github/*", "/rundeck/*"]
+}
+```
+
+| Champ | Rôle |
+|---|---|
+| `name` *(requis)* | Nom du consommateur, repris dans les logs (`consumer`). Lettres, chiffres, `-`, `_` ; ne commence pas par `_` ; unique. |
+| `key` *(requis)* | `${secret:NOM}` : la clé n'est jamais écrite dans le fichier (une valeur en clair le fait refuser). Une clé par consommateur. |
+| `routes` *(requis)* | De 1 à 100 chemins autorisés. `*` remplace n'importe quelle suite de caractères, `/` compris. |
+| `description` | Texte libre. |
+
+Le consommateur envoie sa clé dans l'en-tête `X-API-Key` :
+
+```bash
+curl -H "X-API-Key: $CLE" http://gateway:18007/github/orgs/acme/repos
+```
+
+| Réponse | Quand |
+|---|---|
+| **401** `unauthorized` | clé absente ou qui ne correspond à aucun consommateur : même message dans les deux cas, sur une route protégée comme sur un chemin inconnu |
+| **403** `forbidden` | la clé est valide, mais le chemin n'est pas dans la liste `routes` du consommateur |
+| **404** / **405** | clé valide et chemin autorisé, mais route inconnue / méthode non prévue |
+
+Les clés ne sont lues que dans l'en-tête `X-API-Key` (jamais dans l'URL, où elles finiraient dans
+les logs des proxys) : `Authorization`, un cookie ou un paramètre ne comptent pas, et deux en-têtes
+`X-API-Key` sont refusés. Une route `"public": true` ignore la clé qu'on lui présente.
+
+### Les motifs de `routes`
+
+Un motif est un chemin où `*` remplace n'importe quelle suite de caractères (vide, ou plusieurs
+segments). Le chemin appelé est comparé tel quel, valeurs de paramètres comprises :
+
+| Motif | Autorise | N'autorise pas |
+|---|---|---|
+| `/github/*` | `/github/rate-limit`, `/github/orgs/acme/repos` | `/github` (sans `/`), `/githubx/…` |
+| `/rundeck/projects/prod/*` | `/rundeck/projects/prod/jobs` | `/rundeck/projects/dev/jobs`, `/rundeck/projects/production/jobs` |
+| `/github/*/repos` | `/github/orgs/acme/repos` | `/github/orgs/acme/teams` |
+| `/status` | `/status` | `/status/x` |
+| `/*` | toutes les routes (jamais `/_admin`) | |
+
+Pas de `//`, de `/` final, de `.` ni de `..` dans un motif (le fichier est refusé), au plus 8 `*`.
+
+### Les clés
+
+- **Format** : 16 à 256 caractères ASCII imprimables, sans espace. Générez-les :
+  `openssl rand -hex 32`. Une clé plus courte, ou avec une espace (un secret terminé par une
+  espace est la faute classique), rend le consommateur inutilisable.
+- **Rotation à chaud** : la clé est relue à chaque appel, comme tout secret. Changer le fichier
+  `secrets/CLIENT_RUNDECK_KEY` change la clé *immédiatement* (l'ancienne répond 401). Pour une
+  rotation sans coupure, ajoutez un second fichier de `clients/` avec la nouvelle clé et les mêmes
+  `routes`, basculez le consommateur, puis supprimez l'ancien.
+- **Un consommateur dont la clé est introuvable, inutilisable ou identique à une autre** ne peut
+  pas appeler la gateway (401) ; les autres ne sont pas touchés. Une erreur claire est écrite une
+  fois dans les logs (consommateur, nom du secret, endroits cherchés) et `/health` passe en
+  `degraded` (`clients.degraded`). Deux consommateurs ne partagent pas leur clé : si cela arrive,
+  le premier fichier la garde. Un consommateur ne peut pas non plus avoir la clé d'administration.
+- **Temps constant** : la clé présentée est réduite à une empreinte SHA-256, comparée avec
+  `hmac.compare_digest` à celle de *chaque* consommateur, sans s'arrêter au premier qui correspond.
+  Le temps de réponse ne dépend ni du contenu de la clé, ni de sa longueur, ni du consommateur.
+- **Jamais divulguée** : la clé n'est ni transmise à l'amont, ni écrite dans les logs (le masque
+  la remplace par `***` dès qu'elle est lue), ni affichée par l'administration.
+- **Dans les logs** : la ligne `request` porte `consumer` (le nom, y compris pour un 403) ; pour un
+  refus, `denied` dit pourquoi : `missing_key`, `invalid_key`, `route_not_allowed`. Le client,
+  lui, reçoit le même 401 dans tous les cas : il n'apprend pas si sa clé existe.
+- **Coût** : les clés sont relues à chaque requête (environ 13 µs par consommateur déclaré) : prévu
+  pour quelques dizaines de consommateurs.
+
+Les clés circulent dans les en-têtes : dès que la gateway n'est plus sur un réseau de confiance,
+mettez un reverse proxy HTTPS devant elle.
+
+## Administration
+
+`/_admin/*` a **sa propre clé**, distincte de celles des consommateurs : le secret `ADMIN_KEY`
+(fichier `secrets/ADMIN_KEY`, ou variable `APIGW_SECRET_ADMIN_KEY`), au même format que les clés
+des consommateurs. **Sans ce secret l'administration est fermée** (401 pour tout le monde) et un
+avertissement le dit dans les logs. Une clé de consommateur n'ouvre pas l'administration, la clé
+d'administration n'ouvre aucune route.
+
+```bash
+openssl rand -hex 32 > secrets/ADMIN_KEY
+curl -H "X-Admin-Key: $(cat secrets/ADMIN_KEY)" http://localhost:18007/_admin/routes/details
+```
+
+Dans un navigateur, ouvrez `/_admin/routes` : il demande un identifiant (libre) et un mot de
+passe (la clé d'administration), puis vous reste ouvert pour les autres pages `/_admin`.
+
+| Requête | Réponse |
+|---|---|
+| `GET /health` *(public)* | Compteurs seulement, pour la sonde du conteneur : voir « Rechargement à chaud ». |
+| `GET /_admin/routes` | Une page HTML : méthodes, chemin (cliquable quand on peut l'ouvrir tel quel), accès (publique ou clé requise), source (hôte amont ou fichier déposé), description, et les fichiers de configuration refusés. |
+| `GET /_admin/routes/details` | Le détail en JSON (ci-dessous). |
+| `POST /_admin/cache/purge` | Vide tout le cache : `{"purged": 12, "route": null}`. |
+| `POST /_admin/cache/purge?route=github/org-repos` | Vide celui d'une route (son identifiant) : `{"purged": 3, "route": "github/org-repos"}`. Une route inconnue répond 404 et ne vide rien. |
+
+Le JSON détaillé contient, **sans jamais une valeur secrète** :
+
+- `routes` : pour chacune, `id`, `file`, `path`, `methods`, `public`, `type` (`upstream` ou
+  `local_file`), `degraded` (un secret manque), `secrets` (`{"GITHUB_TOKEN": "present"}`), sa
+  définition telle qu'écrite (donc avec ses `${secret:NOM}`), son fournisseur d'authentification et,
+  pour un fichier déposé, ses fichiers ;
+- `auth` : chaque fournisseur : `token_present`, `expires_at`, `last_refresh`, `refreshes`,
+  `last_error` (la catégorie de la dernière erreur, jamais la réponse de l'amont) et l'état de
+  ses secrets ;
+- `files` : chaque fichier déposé lu : `size`, `modified`, `version` (début du SHA-256) et `state` :
+  `ok`, `stale` (la dernière version est refusée, la précédente reste servie, `error` dit où),
+  `refused` (aucune version valide) ou `not_loaded` (pas encore demandé) ;
+- `clients` : chaque consommateur, ses `routes` et l'état de sa clé (`ok`, `missing`, `invalid`,
+  `duplicate`) ; jamais la clé ;
+- `errors` : les fichiers de configuration refusés, avec `previous_kept` quand la dernière version
+  valide reste en service.
+
+Tout ce que l'administration renvoie passe par le masque des logs : une valeur secrète connue y
+serait remplacée par `***`. La page HTML échappe tout ce qu'elle affiche, ne contient aucun script
+et se protège (`Content-Security-Policy`, `X-Frame-Options`, `no-store`).
 
 ## Authentification vers l'amont
 
@@ -303,8 +439,9 @@ chancelle n'est pas bombardée.
 **Vidage et nettoyage.** Modifier ou supprimer le fichier d'une route vide son cache aussitôt
 (inutile de redémarrer). Les entrées expirées sont retirées chaque minute ; si la taille dépasse
 `CACHE_MAX_MB`, on retire d'abord celles qui expirent le plus tôt, jusqu'à 90 % du budget. Le
-vidage à la demande (`POST /_admin/cache/purge`) arrive avec l'administration (lot 7) ; en
-attendant, vider le volume `cache` suffit. Une entrée abîmée est ignorée et remplacée.
+vidage à la demande se fait par l'[administration](#administration) :
+`POST /_admin/cache/purge` (tout le cache) ou `POST /_admin/cache/purge?route=<id>` (une route).
+Une entrée abîmée est ignorée et remplacée.
 
 Un fichier du cache ne contient que ce que l'amont a répondu : jamais la requête, de jeton ni de secret.
 
@@ -639,7 +776,7 @@ son contenu ne change pas son `ETag`.
 
 ## Rechargement à chaud
 
-La gateway surveille `CONFIG_DIR` (`routes/`, `auth/` et `schemas/`) : un fichier ajouté, modifié ou
+La gateway surveille `CONFIG_DIR` (`routes/`, `auth/`, `clients/` et `schemas/`) : un fichier ajouté, modifié ou
 supprimé est pris en compte après `RELOAD_DEBOUNCE_MS` (300 ms par défaut), sans redémarrage ni
 coupure. (Les fichiers déposés dans `FILES_DIR` ne passent pas par là : ils sont relus dès qu'ils
 changent, voir « Fichiers déposés ».)
@@ -647,17 +784,25 @@ changent, voir « Fichiers déposés ».)
 - Un fichier **invalide est refusé** avec une erreur claire dans les logs ; les autres routes ne
   sont pas touchées. S'il était déjà chargé, **sa dernière version valide reste en service**.
 - Deux routes de même chemin et de même méthode : la seconde (ordre alphabétique) est refusée.
-  Deux fichiers de `auth/` de même `name` : idem. Une route dont le fournisseur n'existe pas (ou
+  Deux fichiers de `auth/` de même `name`, ou de `clients/` de même `name` ou de même `key` :
+  idem. Une route dont le fournisseur n'existe pas (ou
   est refusé) est refusée, et redevient valide dès que le fournisseur arrive ; de même pour un
   `schema` inconnu ou refusé.
 - Un rescan de sécurité tourne toutes les `RELOAD_INTERVAL_S` secondes, au cas où le disque ne
   remonterait pas les événements (NFS…). `WATCH_POLLING=true` force la surveillance par scrutation.
-- `/health` passe en `degraded` (toujours HTTP 200) tant qu'un fichier est refusé :
-  `{"status": "degraded", "routes": {"loaded", "errors", "degraded"}, "auth": {"loaded", "errors"},
-  "cache": {"routes", "ready"}, "files": {"routes", "ready"}}` (`cache.routes` : routes amont avec
-  `cache_ttl` ; `ready: false` : dossier du cache inutilisable, donc `degraded` si une route en a
-  besoin ; `files.routes` : routes `local_file` ; `ready: false` : `FILES_DIR` n'est pas un dossier,
-  donc `degraded` si une route en a besoin).
+- `/health` (public : des compteurs, jamais un nom) passe en `degraded` (toujours HTTP 200) tant
+  qu'un fichier est refusé, qu'un secret manque ou qu'une clé de consommateur est inutilisable :
+  `{"status": "degraded", "routes": {"loaded", "errors", "degraded"}, "auth": {"loaded", "errors",
+  "failing"}, "clients": {"loaded", "errors", "degraded"}, "cache": {"routes", "ready"},
+  "files": {"routes", "ready", "errors"}}`. `routes.degraded` : routes dont un secret manque ;
+  `auth.failing` : fournisseurs dont la dernière demande de jeton a échoué (information : l'amont
+  a pu revenir, on ne le sait qu'à la requête suivante, donc sans `degraded`) ;
+  `clients.degraded` : consommateurs dont la clé est introuvable, inutilisable ou en double ;
+  `cache.routes` : routes amont avec `cache_ttl` (`ready: false` : dossier du cache inutilisable,
+  donc `degraded` si une route en a besoin) ; `files.routes` : routes `local_file` (`ready: false` :
+  `FILES_DIR` n'est pas un dossier, donc `degraded` si une route en a besoin) ; `files.errors` :
+  fichiers déposés dont la dernière version est refusée (`degraded` : le producteur a un problème).
+  L'absence de clé d'administration n'est pas un défaut.
 - Les certificats d'entreprise (`CERTS_DIR`) ne sont lus qu'au démarrage.
 
 Pour synchroniser le dossier depuis un autre serveur, écrivez **dans** le dossier existant
@@ -670,9 +815,9 @@ surveillé.
 |---|---|---|
 | `PORT` | `18007` | Port d'écoute. |
 | `HOST` | `127.0.0.1` (`0.0.0.0` dans l'image) | Adresse d'écoute. |
-| `CONFIG_DIR` | `./config` (`/code/config`) | Dossier de configuration (contient `routes/` et, facultatif, `auth/`). |
+| `CONFIG_DIR` | `./config` (`/code/config`) | Dossier de configuration (contient `routes/` et, facultatifs, `auth/`, `clients/`, `schemas/`). |
 | `SECRETS_DIR` | `./secrets` (`/code/secrets`) | Dossier des secrets : un fichier par secret. |
-| `APIGW_SECRET_<NOM>` | | Valeur du secret `NOM` si aucun fichier `SECRETS_DIR/NOM` n'existe. |
+| `APIGW_SECRET_<NOM>` | | Valeur du secret `NOM` si aucun fichier `SECRETS_DIR/NOM` n'existe. Ex. `APIGW_SECRET_ADMIN_KEY`. |
 | `CERTS_DIR` | `./certs` (`/code/certs`) | CA d'entreprise ajoutées aux certificats système (`.crt`, `.pem`, `.cer`). |
 | `FILES_DIR` | `./files` (`/code/files`) | Fichiers JSON déposés par les producteurs (routes `local_file`), en lecture seule. |
 | `MAX_FILE_SIZE_MB` | `10` | Taille max d'un fichier déposé (1 à 1000). |
@@ -701,7 +846,9 @@ Une ligne JSON par événement sur la sortie standard. Chaque requête produit u
  "duration_ms": 3.7, "route": "github/rate-limit", "upstream_status": 200}
 ```
 
-Selon le cas s'ajoutent `auth` (fournisseur utilisé), `auth_retry: true` (l'appel a été rejoué
+Selon le cas s'ajoutent `consumer` (le consommateur authentifié, `_admin` pour l'administration),
+`denied` (pourquoi un appel est refusé : `missing_key`, `invalid_key`, `route_not_allowed`,
+`admin_disabled` : jamais dit au client), `auth` (fournisseur utilisé), `auth_retry: true` (l'appel a été rejoué
 après un 401), `error` (code de l'erreur renvoyée), `auth_reason` (pourquoi le jeton n'a pas pu
 être obtenu), `cache` (`hit`, `miss`, `shared`) et `cache_age_s`, `pages` (pagination), `partial`
 (pourquoi une pagination a été interrompue), `retries` (nouvelles tentatives faites),
@@ -719,8 +866,8 @@ tous les champs de tous les logs, exceptions comprises.
 apigw/            le code (≈ 20 modules courts)
   app.py            assemblage Starlette, lifespan
   gateway.py        le chemin d'une requête : route → contrôle d'accès → jeton → amont → réponse
-  config.py         rechargement à chaud (routes/, auth/, schemas/), assemblage routes ↔ fournisseurs ↔ schémas
-  loaders.py        un fichier JSON → une Route ou un AuthConfig, avec tous les contrôles
+  config.py         rechargement à chaud (routes/, auth/, clients/, schemas/), assemblage des quatre sortes de fichiers
+  loaders.py        un fichier JSON → une Route, un AuthConfig, un ClientConfig…, avec tous les contrôles
   schema.py         validation JSON Schema (configuration et fichiers déposés), messages sans valeur citée
   auth_upstream.py  fournisseurs d'authentification amont, jeton en mémoire, renouvellement
   routes.py         route, correspondance des chemins, paramètres sûrs
@@ -736,7 +883,8 @@ apigw/            le code (≈ 20 modules courts)
   sandbox_child.py  le code du processus isolé : liste blanche, builtins réduits, limites système
   secrets.py        ${secret:NOM} : fournisseurs (fichier, variable), résolveur, masque
   debug.py          mode debug : appel amont et curl masqués
-  auth_inbound.py   contrôle des appels entrants
+  auth_inbound.py   contrôle des appels entrants : clés X-API-Key (401/403), clé d'administration
+  admin.py          /_admin : page des routes, détail JSON, purge du cache
   watcher.py        surveillance des dossiers
   logs.py settings.py errors.py
   schemas/          JSON Schema des fichiers de configuration
@@ -751,7 +899,7 @@ Dockerfile  docker-compose.yml  .env.example
 
 ```bash
 pip install -e ".[dev]"
-pytest              # ≈ 1 170 tests, une vingtaine de secondes
+pytest              # ≈ 1 500 tests, une trentaine de secondes
 ruff check . && ruff format --check .
 ```
 
@@ -765,5 +913,5 @@ ruff check . && ruff format --check .
 | 4 | Cache disque, pagination, retries, limites de débit amont | ✅ |
 | 5 | Transformation : JMESPath, `inject_data`, Python facultatif et isolé | ✅ |
 | 6 | Fichiers JSON déposés (`local_file`), schémas de validation, `ETag`/304 | ✅ |
-| 7 | Clés clients, administration | à venir |
+| 7 | Clés d'API par consommateur (401/403), administration (`/_admin`), `/health` complet | ✅ |
 | 8 | Déploiement Ansible, guides, sécurité | à venir |

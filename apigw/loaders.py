@@ -1,5 +1,5 @@
-"""Un fichier de configuration -> un objet validé : ``Route`` (routes/), ``AuthConfig`` (auth/)
-ou ``FileSchema`` (schemas/).
+"""Un fichier de configuration -> un objet validé : ``Route`` (routes/), ``AuthConfig`` (auth/),
+``FileSchema`` (schemas/) ou ``ClientConfig`` (clients/).
 
 Deux niveaux de contrôle : le JSON Schema (forme du fichier, aussi utilisé par les éditeurs et la
 CI du dépôt de config), puis les règles qu'un schéma ne sait pas exprimer (hôte sans secret,
@@ -24,6 +24,8 @@ from .routes import (
     PROTOCOL_HEADERS,
     Route,
     compile_path,
+    glob_match,
+    glob_parts,
     segments,
 )
 from .schema import FileSchema, SchemaProblem, compile_schema, schema_errors, summarize
@@ -360,3 +362,54 @@ def parse_schema(raw: bytes, rel_file: str, *, allow_python: bool = False) -> Fi
     except SchemaProblem as exc:
         raise ConfigError(str(exc)) from None
     return FileSchema(rel_file, hashlib.sha256(raw).hexdigest(), validator)
+
+
+# --------------------------------------------------------------------- consommateurs (clés d'API)
+
+MAX_WILDCARDS = 8  # par motif : au-delà, ce n'est plus un motif lisible
+
+
+@dataclass(frozen=True)
+class ClientConfig:
+    """Un consommateur de la gateway : sa clé (un secret) et les chemins qu'il peut appeler."""
+
+    name: str
+    file: str  # chemin relatif à CONFIG_DIR (ex. "clients/rundeck.json")
+    key_secret: str  # nom du secret qui contient la clé (jamais la clé elle-même)
+    routes: tuple[str, ...]  # motifs de chemin, tels qu'écrits (ex. "/github/*")
+    description: str
+    secrets: frozenset[str]  # = {key_secret}
+    definition: Mapping[str, Any] = field(repr=False, compare=False)  # JSON tel qu'écrit
+    patterns: tuple[tuple[str, ...], ...] = field(repr=False, compare=False, default=())
+
+    def allows(self, path: str) -> bool:
+        """Ce consommateur peut-il appeler ce chemin ?"""
+        return any(glob_match(parts, path) for parts in self.patterns)
+
+
+def build_client(doc: dict[str, Any], rel_file: str) -> ClientConfig:
+    """Contrôles que le JSON Schema ne sait pas exprimer, puis construction de l'objet."""
+    for pattern in doc["routes"]:
+        if any(part in {"", ".", ".."} for part in pattern[1:].split("/")):
+            raise ConfigError(
+                "routes : un motif n'a ni segment vide (// ou / final), ni '.' ni '..' ; "
+                "pour tout un préfixe, écrivez /prefixe/*"
+            )
+        if pattern.count("*") > MAX_WILDCARDS:
+            raise ConfigError(f"routes : au plus {MAX_WILDCARDS} * par motif")
+    key_secret = next(iter(references(doc["key"])))  # le schéma garantit exactement ${secret:NOM}
+    return ClientConfig(
+        name=doc["name"],
+        file=rel_file,
+        key_secret=key_secret,
+        routes=tuple(doc["routes"]),
+        description=doc.get("description", ""),
+        secrets=frozenset({key_secret}),
+        definition=doc,
+        patterns=tuple(glob_parts(pattern) for pattern in doc["routes"]),
+    )
+
+
+def parse_client(raw: bytes, rel_file: str, *, allow_python: bool = False) -> ClientConfig:
+    # `allow_python` : interface commune des analyseurs, sans objet pour un consommateur.
+    return build_client(_validated("client", raw), rel_file)

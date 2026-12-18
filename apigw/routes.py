@@ -135,6 +135,32 @@ def path_shape(path: str) -> str:
     return PARAM_RE.sub("{}", path)
 
 
+def glob_parts(pattern: str) -> tuple[str, ...]:
+    """Un motif de chemin (``/github/*``) découpé sur ses ``*``, prêt pour `glob_match`."""
+    return tuple(pattern.split("*"))
+
+
+def glob_match(parts: tuple[str, ...], text: str) -> bool:
+    """`text` correspond-il au motif ? Seul ``*`` est spécial : il remplace n'importe quelle suite
+    de caractères (vide ou non, ``/`` compris). Sans expression régulière : le temps de calcul
+    reste proportionnel à la taille du chemin, quel que soit le motif."""
+    first, *rest = parts
+    if not rest:
+        return text == first
+    last = rest.pop()
+    if len(text) < len(first) + len(last) or not text.startswith(first) or not text.endswith(last):
+        return False
+    position, end = len(first), len(text) - len(last)
+    # Chaque morceau du milieu, dans l'ordre, au plus tôt : c'est toujours le meilleur choix pour
+    # laisser de la place aux suivants.
+    for part in rest:
+        found = text.find(part, position, end)
+        if found < 0:
+            return False
+        position = found + len(part)
+    return True
+
+
 @dataclass(frozen=True)
 class Match:
     route: Route | None

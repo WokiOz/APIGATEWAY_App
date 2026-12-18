@@ -374,7 +374,8 @@ def test_check_counts_the_schemas(env, capsys):
     env.file_route("x", "x.json", schema="schemas/export.schema.json")
     assert check(env.config) == 0
     assert capsys.readouterr().out.strip() == (
-        "1 route(s), 0 fournisseur(s) d'authentification et 1 schéma(s) valides, 0 erreur(s)"
+        "1 route(s), 0 fournisseur(s) d'authentification, 0 consommateur(s) et "
+        "1 schéma(s) valides, 0 erreur(s)"
     )
 
 
@@ -386,8 +387,8 @@ def test_check_fails_on_a_broken_schema_or_a_dangling_reference(env, capsys):
     assert "ERREUR schemas/bad.json : JSON Schema invalide" in captured.err
     assert "ERREUR routes/x.json : schéma inconnu ou refusé" in captured.err
     assert (
-        "0 route(s), 0 fournisseur(s) d'authentification et 0 schéma(s) valides, 2 erreur(s)"
-        in captured.out
+        "0 route(s), 0 fournisseur(s) d'authentification, 0 consommateur(s) et "
+        "0 schéma(s) valides, 2 erreur(s)" in captured.out
     )
 
 

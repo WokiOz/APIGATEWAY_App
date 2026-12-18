@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -78,6 +79,23 @@ class Env:
         doc = {"path": f"/{name}", "local_file": local_file, "public": True, **fields}
         doc = {key: value for key, value in doc.items() if value is not None}
         return self.raw(f"routes/{name}.json", json.dumps(doc))
+
+    def client(self, name: str, routes=("/*",), *, key: bool = True, secret=None, **fields) -> str:
+        """Écrit clients/<name>.json et (sauf `key=False`) le secret qui contient sa clé ; renvoie
+        cette clé. Une valeur None retire le champ."""
+        secret = secret or "CLIENT_" + re.sub(r"\W", "_", name).upper() + "_KEY"
+        value = f"key-of-{name}-0123456789abcdef"
+        if key:
+            self.secret(secret, value)
+        doc = {"name": name, "key": "${secret:" + secret + "}", "routes": list(routes), **fields}
+        doc = {key: val for key, val in doc.items() if val is not None}
+        self.raw(f"clients/{name}.json", json.dumps(doc))
+        return value
+
+    def admin_key(self, value: str = "admin-key-0123456789abcdef") -> str:
+        """Pose la clé d'administration (le secret ADMIN_KEY) ; renvoie sa valeur."""
+        self.secret("ADMIN_KEY", value)
+        return value
 
     def schema(self, name: str, doc: object) -> Path:
         """Écrit schemas/<name> (un JSON Schema pour les fichiers déposés)."""
