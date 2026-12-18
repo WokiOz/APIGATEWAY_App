@@ -55,8 +55,9 @@ def check(config_dir: Path) -> int:
     for error in snapshot.errors:
         print(f"ERREUR {error.file} : {error.message}", file=sys.stderr)
     print(
-        f"{len(snapshot.routes)} route(s) et {len(snapshot.auth)} fournisseur(s) "
-        f"d'authentification valides, {len(snapshot.errors)} erreur(s)"
+        f"{len(snapshot.routes)} route(s), {len(snapshot.auth)} fournisseur(s) "
+        f"d'authentification, {len(snapshot.clients)} consommateur(s) et "
+        f"{len(snapshot.schemas)} schéma(s) valides, {len(snapshot.errors)} erreur(s)"
     )
     return 1 if snapshot.errors else 0
 

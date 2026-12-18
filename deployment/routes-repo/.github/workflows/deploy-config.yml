@@ -1,0 +1,63 @@
+name: Déployer la configuration
+
+# À chaque fusion dans main, la configuration est validée, puis copiée dans config/ du serveur.
+# La gateway la recharge toute seule : aucun redémarrage. Une configuration refusée par la
+# validation n'est jamais copiée. Voir le README de ce dépôt.
+
+on:
+  push:
+    branches: [main]
+    paths: ["routes/**", "auth/**", "clients/**", "schemas/**"]
+  workflow_dispatch:
+    inputs:
+      max_delete:
+        description: Nombre maximal de fichiers à supprimer sur le serveur (20 si vide)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apigw-deploy # un seul déploiement à la fois, de la configuration comme de la pile
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    uses: WokiOz/APIGATEWAY_App/.github/workflows/validate-config.yml@main # voir validate.yml
+    with:
+      gateway_ref: ${{ vars.APIGW_GATEWAY_REF || 'main' }}
+      allow_python_transform: ${{ vars.APIGW_ALLOW_PYTHON_TRANSFORM == 'true' }}
+    secrets:
+      gateway_token: ${{ secrets.APIGW_GATEWAY_TOKEN }}
+
+  deploy:
+    name: Copier sur le serveur
+    needs: validate
+    if: github.ref == 'refs/heads/main' # jamais depuis une autre branche, même à la main
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # environment: production # facultatif : réserve les secrets à ce job (Settings > Environments)
+    env:
+      DEPLOY_HOST: ${{ vars.APIGW_DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.APIGW_DEPLOY_USER }}
+      DEPLOY_DIR: ${{ vars.APIGW_DEPLOY_DIR || '/srv/apigw' }}
+      SSH_PORT: ${{ vars.APIGW_DEPLOY_SSH_PORT }}
+      KNOWN_HOSTS: ${{ vars.APIGW_DEPLOY_KNOWN_HOSTS }}
+      GATEWAY_PORT: ${{ vars.APIGW_PORT || '18007' }}
+      MAX_DELETE: ${{ inputs.max_delete || '20' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Préparer SSH
+        env:
+          SSH_KEY: ${{ secrets.APIGW_DEPLOY_SSH_KEY }}
+        run: bash deploy/prepare-ssh.sh >> "$GITHUB_ENV"
+
+      - name: Copier la configuration
+        run: bash deploy/sync-config.sh "$DEPLOY_TARGET:$DEPLOY_DIR/config"
+
+      - name: Vérifier que la gateway est « ok »
+        run: bash deploy/check-health.sh "$DEPLOY_TARGET" "$GATEWAY_PORT"

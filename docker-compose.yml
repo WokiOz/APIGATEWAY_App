@@ -12,16 +12,25 @@ services:
       PORT: ${PORT:-18007}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       WATCH_POLLING: ${WATCH_POLLING:-false}
+      RELOAD_DEBOUNCE_MS: ${RELOAD_DEBOUNCE_MS:-300}
+      RELOAD_INTERVAL_S: ${RELOAD_INTERVAL_S:-60}
+      MAX_BODY_MB: ${MAX_BODY_MB:-5}
+      MAX_UPSTREAM_MB: ${MAX_UPSTREAM_MB:-50}
       CACHE_MAX_MB: ${CACHE_MAX_MB:-500}
+      MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-10}
+      FILES_MEMORY_MB: ${FILES_MEMORY_MB:-256}
       ALLOW_PYTHON_TRANSFORM: ${ALLOW_PYTHON_TRANSFORM:-false}
       PYTHON_TRANSFORM_MB: ${PYTHON_TRANSFORM_MB:-512}
     # Secrets passés en variables : ajoutez APIGW_SECRET_<NOM> sous `environment:`
     # ou un `env_file:` (le fichier prime sur la variable quand les deux existent).
+    # APIGW_MOUNT_OPTS=,z (voir .env.example) : serveur avec SELinux actif (Podman sur RHEL, Fedora…).
     volumes:
-      - ./config:/code/config:ro   # routes (dépôt de routes), rechargées à chaud
-      - ./secrets:/code/secrets:ro # un fichier par secret : secrets/NOM (relu à chaque usage)
-      - ./certs:/code/certs:ro     # CA d'entreprise (.crt, .pem, .cer), lues au démarrage
-      - cache:/code/cache          # cache disque des réponses amont : le seul volume en écriture
+      - ./config:/code/config:ro${APIGW_MOUNT_OPTS:-}   # routes (dépôt de routes), rechargées à chaud
+      - ./secrets:/code/secrets:ro${APIGW_MOUNT_OPTS:-} # un fichier par secret : secrets/NOM (relu à chaque usage),
+                                                         # dont ADMIN_KEY (/_admin) et CLIENT_<NOM>_KEY (consommateurs)
+      - ./certs:/code/certs:ro${APIGW_MOUNT_OPTS:-}     # CA d'entreprise (.crt, .pem, .cer), lues au démarrage
+      - ./files:/code/files:ro${APIGW_MOUNT_OPTS:-}     # fichiers JSON déposés par les producteurs (ex. Rundeck)
+      - cache:/code/cache                                # cache disque des réponses amont : le seul volume en écriture
     read_only: true
     tmpfs:
       - /tmp

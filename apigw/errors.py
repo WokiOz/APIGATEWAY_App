@@ -20,3 +20,13 @@ class GatewayError(Exception):
     def response(self, request_id: str) -> JSONResponse:
         body = {"error": self.code, "message": self.message, "request_id": request_id}
         return JSONResponse(body, status_code=self.status, headers=self.headers)
+
+
+def method_not_allowed(allowed: frozenset[str] | set[str]) -> GatewayError:
+    """405 avec l'en-tête `Allow` (les méthodes acceptées sur ce chemin)."""
+    return GatewayError(
+        405,
+        "method_not_allowed",
+        "Méthode non autorisée sur cette route.",
+        {"Allow": ", ".join(sorted(allowed))},
+    )

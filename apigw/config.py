@@ -1,8 +1,10 @@
 """Configuration courante et rechargement à chaud.
 
-Un fichier JSON = une route (``CONFIG_DIR/routes/**/*.json``) ou un fournisseur d'authentification
-(``CONFIG_DIR/auth/**/*.json``, dossier facultatif). Chaque rechargement relit tout, mais ne
-re-valide que les fichiers dont le contenu a changé (empreinte).
+Un fichier JSON = une route (``CONFIG_DIR/routes/**/*.json``), un fournisseur d'authentification
+(``CONFIG_DIR/auth/**/*.json``), un consommateur et sa clé d'API (``CONFIG_DIR/clients/**/*.json``)
+ou un JSON Schema pour les fichiers déposés (``CONFIG_DIR/schemas/**/*.json``) ; seul le dossier
+des routes est obligatoire. Chaque rechargement relit tout, mais ne re-valide que les fichiers dont
+le contenu a changé (empreinte).
 
 Règles :
 * un fichier invalide est refusé avec une erreur claire dans les logs, sans toucher aux autres ;
@@ -22,18 +24,35 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from .loaders import AuthConfig, ConfigError, parse_auth, parse_route
+from .loaders import (
+    AuthConfig,
+    ClientConfig,
+    ConfigError,
+    parse_auth,
+    parse_client,
+    parse_route,
+    parse_schema,
+)
 from .routes import Route, RouteTable, path_shape
+from .schema import FileSchema
 from .secrets import SecretResolver
 
 log = logging.getLogger("apigw.config")
 
 MAX_CONFIG_BYTES = 256 * 1024
-PARSERS: dict[str, Callable[..., Route | AuthConfig]] = {
+Item = Route | AuthConfig | FileSchema | ClientConfig
+PARSERS: dict[str, Callable[..., Item]] = {
     "routes": parse_route,
     "auth": parse_auth,
+    "clients": parse_client,
+    "schemas": parse_schema,
 }
-REFUSED = {"routes": "route refusée", "auth": "fournisseur d'authentification refusé"}
+REFUSED = {
+    "routes": "route refusée",
+    "auth": "fournisseur d'authentification refusé",
+    "clients": "consommateur refusé",
+    "schemas": "schéma de fichier refusé",
+}
 
 
 @dataclass(frozen=True)
@@ -49,6 +68,10 @@ class Snapshot:
     errors: tuple[LoadError, ...] = ()
     loaded_at: float = 0.0
     auth: Mapping[str, AuthConfig] = field(default_factory=lambda: MappingProxyType({}))
+    # JSON Schemas des fichiers déposés, par chemin relatif à CONFIG_DIR (ex. "schemas/x.json")
+    schemas: Mapping[str, FileSchema] = field(default_factory=lambda: MappingProxyType({}))
+    # Consommateurs (clés d'API) par nom
+    clients: Mapping[str, ClientConfig] = field(default_factory=lambda: MappingProxyType({}))
 
 
 def _json_files(base: Path) -> Iterator[tuple[str, Path]]:
@@ -66,8 +89,14 @@ def _kind(rel: str) -> str:
     return rel.split("/", 1)[0]
 
 
-def _label(item: Route | AuthConfig) -> str:
-    return item.id if isinstance(item, Route) else f"auth:{item.name}"
+def _label(item: Item) -> str:
+    if isinstance(item, Route):
+        return item.id
+    if isinstance(item, AuthConfig):
+        return f"auth:{item.name}"
+    if isinstance(item, ClientConfig):
+        return f"client:{item.name}"
+    return f"schema:{item.file.removeprefix('schemas/')}"
 
 
 class ConfigManager:
@@ -86,7 +115,7 @@ class ConfigManager:
         self.available = False  # le dossier routes/ existe et se lit
         self.snapshot = Snapshot(RouteTable())
         # fichier -> (empreinte, objet valide) / (empreinte, message d'erreur)
-        self._valid: dict[str, tuple[str, Route | AuthConfig]] = {}
+        self._valid: dict[str, tuple[str, Item]] = {}
         self._invalid: dict[str, tuple[str, str]] = {}
         self._conflicts_logged: frozenset[LoadError] = frozenset()
         self._missing_logged: set[tuple[str, str]] = set()
@@ -101,7 +130,12 @@ class ConfigManager:
             return self.snapshot
         self.available = True
 
-        files = dict(_json_files(routes_dir)) | dict(_json_files(self.config_dir / "auth"))
+        files = (
+            dict(_json_files(routes_dir))
+            | dict(_json_files(self.config_dir / "auth"))
+            | dict(_json_files(self.config_dir / "clients"))
+            | dict(_json_files(self.config_dir / "schemas"))
+        )
         added: list[str] = []
         updated: list[str] = []
         for rel, path in files.items():
@@ -114,8 +148,12 @@ class ConfigManager:
             self._invalid.pop(rel, None)
 
         auth, auth_conflicts = self._build_auth()
-        routes, route_conflicts = self._build_table(auth)
-        conflicts = auth_conflicts + route_conflicts
+        clients, client_conflicts = self._build_clients()
+        schemas = {
+            rel: item for rel, (_, item) in self._valid.items() if isinstance(item, FileSchema)
+        }
+        routes, route_conflicts = self._build_table(auth, schemas)
+        conflicts = auth_conflicts + client_conflicts + route_conflicts
         errors = tuple(
             sorted(
                 [
@@ -137,13 +175,22 @@ class ConfigManager:
         self._check_secrets(routes, auth)
         changed = bool(added or updated or removed)
         if changed or errors != self.snapshot.errors or not self._loaded_once:
-            self.snapshot = Snapshot(routes, errors, time.time(), MappingProxyType(auth))
+            self.snapshot = Snapshot(
+                routes,
+                errors,
+                time.time(),
+                MappingProxyType(auth),
+                MappingProxyType(schemas),
+                MappingProxyType(clients),
+            )
         if changed or not self._loaded_once:
             log.info(
                 "configuration chargée",
                 extra={
                     "routes": len(routes),
                     "auth": len(auth),
+                    "clients": len(clients),
+                    "schemas": len(schemas),
                     "added": added,
                     "updated": updated,
                     "removed": removed,
@@ -254,9 +301,44 @@ class ConfigManager:
             auth[config.name] = config
         return auth, conflicts
 
-    def _build_table(self, auth: Mapping[str, AuthConfig]) -> tuple[RouteTable, list[LoadError]]:
+    def _build_clients(self) -> tuple[dict[str, ClientConfig], list[LoadError]]:
+        """Consommateurs par nom. Un nom (ou un secret de clé) déjà pris refuse le second fichier :
+        deux consommateurs ne partagent ni leur nom ni leur clé."""
+        clients: dict[str, ClientConfig] = {}
+        by_secret: dict[str, ClientConfig] = {}
+        conflicts: list[LoadError] = []
+        for rel in sorted(self._valid):
+            client = self._valid[rel][1]
+            if not isinstance(client, ClientConfig):
+                continue
+            if client.name in clients:
+                owner = clients[client.name].file
+                conflicts.append(
+                    LoadError(
+                        rel, f"conflit : le consommateur '{client.name}' existe déjà ({owner})"
+                    )
+                )
+                continue
+            if client.key_secret in by_secret:
+                other = by_secret[client.key_secret]
+                conflicts.append(
+                    LoadError(
+                        rel,
+                        f"conflit : la clé ${{secret:{client.key_secret}}} est déjà celle du "
+                        f"consommateur '{other.name}' ({other.file}) ; une clé par consommateur",
+                    )
+                )
+                continue
+            clients[client.name] = client
+            by_secret[client.key_secret] = client
+        return clients, conflicts
+
+    def _build_table(
+        self, auth: Mapping[str, AuthConfig], schemas: Mapping[str, FileSchema]
+    ) -> tuple[RouteTable, list[LoadError]]:
         """Assemble la table ; à forme et méthode identiques, la seconde route est refusée.
-        Une route dont le fournisseur d'authentification manque ou entre en conflit est refusée."""
+        Une route dont le fournisseur d'authentification ou le schéma manque (ou est refusé) l'est
+        aussi."""
         taken: dict[str, list[tuple[set[str], str]]] = {}
         routes: list[Route] = []
         conflicts: list[LoadError] = []
@@ -264,7 +346,7 @@ class ConfigManager:
             route = self._valid[rel][1]
             if not isinstance(route, Route):
                 continue
-            problem = self._auth_problem(route, auth)
+            problem = self._auth_problem(route, auth) or self._schema_problem(route, schemas)
             if problem:
                 conflicts.append(LoadError(rel, problem))
                 continue
@@ -281,6 +363,12 @@ class ConfigManager:
             taken.setdefault(path_shape(route.path), []).append((methods, rel))
             routes.append(route)
         return RouteTable(routes), conflicts
+
+    @staticmethod
+    def _schema_problem(route: Route, schemas: Mapping[str, FileSchema]) -> str | None:
+        if route.schema is None or route.schema in schemas:
+            return None
+        return f"schéma inconnu ou refusé : '{route.schema}' (voir config/schemas/)"
 
     @staticmethod
     def _auth_problem(route: Route, auth: Mapping[str, AuthConfig]) -> str | None:

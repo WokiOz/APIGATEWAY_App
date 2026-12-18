@@ -18,6 +18,8 @@ jobs:
         python: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
@@ -30,49 +32,143 @@ jobs:
       - name: Valider la configuration d'exemple
         run: python -m apigw check config
 
+  deployment:
+    name: Déploiement (yamllint, actionlint, shellcheck, ansible-lint)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      # Versions figées : un nouvel avertissement d'un outil ne doit pas casser la CI sans changement de code.
+      - name: Installer les outils
+        run: >-
+          pip install yamllint==1.38.0 "ansible-core>=2.22,<2.23" ansible-lint==26.11.1
+          actionlint-py==1.7.12.25 shellcheck-py==0.12.0.1
+      - name: YAML (workflows, compose, playbook, modèles du dépôt de routes)
+        run: yamllint .
+      - name: Workflows (actionlint, avec shellcheck sur chaque étape run)
+        run: actionlint .github/workflows/*.yml deployment/routes-repo/.github/workflows/*.yml
+      - name: Scripts shell
+        run: shellcheck scripts/*.sh deployment/routes-repo/deploy/*.sh
+      - name: Playbook Ansible (syntaxe et ansible-lint, profil production)
+        run: |
+          ansible-playbook --syntax-check -i deployment/ansible/inventory.example.yml deployment/ansible/deploy.yml
+          ansible-lint --offline deployment/ansible
+      - name: docker-compose.yml
+        run: docker compose config -q
+
+  # Le workflow réutilisable que les dépôts de routes appellent, essayé ici sur la configuration
+  # d'exemple, avec le code de cette même révision.
+  config-workflow:
+    name: Workflow de validation (configuration d'exemple)
+    uses: ./.github/workflows/validate-config.yml
+    with:
+      config_path: config
+      gateway_repository: ${{ github.repository }}
+      gateway_ref: ${{ github.sha }}
+
   image:
     name: Image conteneur
-    needs: test # tests bloquants : pas d'image si un test échoue
+    needs: [test, deployment, config-workflow] # contrôles bloquants : pas d'image si l'un échoue
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Construire et tester l'image (mêmes restrictions que docker-compose.yml)
         run: |
           docker build -t apigw:smoke .
+          # Secrets factices, propres à ce test : sans eux /health serait « degraded » (les routes
+          # d'exemple en réclament). Lisibles par l'utilisateur 10001 du conteneur.
+          mkdir -p smoke/secrets
+          for name in GITHUB_TOKEN ARIA_USER ARIA_PASSWORD; do echo "ci-$name" > "smoke/secrets/$name"; done
+          openssl rand -hex 32 > smoke/secrets/CLIENT_RUNDECK_KEY
+          openssl rand -hex 32 > smoke/secrets/ADMIN_KEY
+          chmod 755 smoke/secrets && chmod 644 smoke/secrets/*
           docker run -d --name gw -p 18007:18007 \
             --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
-            -v "$PWD/config:/code/config:ro" -v "$PWD/secrets:/code/secrets:ro" \
+            -v "$PWD/config:/code/config:ro" -v "$PWD/smoke/secrets:/code/secrets:ro" \
             -v apigw-smoke-cache:/code/cache apigw:smoke
-          for i in $(seq 1 30); do curl -fsS http://localhost:18007/health && break; sleep 1; done
-          curl -fsS http://localhost:18007/health | grep -q '"status":"ok"'
-          curl -fsS http://localhost:18007/health | grep -q '"ready":true'  # cache disque utilisable
+          for _ in $(seq 1 30); do curl -fsS http://localhost:18007/health && break; sleep 1; done
+          health=$(curl -fsS http://localhost:18007/health)
+          grep -q '"status":"ok"' <<<"$health"
+          grep -q '"ready":true' <<<"$health"  # cache disque utilisable
           docker exec gw python -m apigw.healthcheck
           test "$(docker exec gw id -u)" = "10001"
+
+      - name: Clés d'API et administration dans le conteneur durci
+        run: |
+          URL=http://localhost:18007
+          code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+          CLIENT_KEY=$(cat smoke/secrets/CLIENT_RUNDECK_KEY)
+          ADMIN_KEY=$(cat smoke/secrets/ADMIN_KEY)
+          test "$(code $URL/github/orgs/acme/repos)" = 401                           # fermé par défaut
+          test "$(code $URL/chemin-inconnu)" = 401                                   # pas d'énumération
+          test "$(code -H "X-API-Key: $ADMIN_KEY" $URL/github/orgs/acme/repos)" = 401  # la clé d'admin n'ouvre aucune route
+          test "$(code -H "X-API-Key: $CLIENT_KEY" $URL/aria/projects)" = 403        # clé valide, route hors de sa liste
+          test "$(code $URL/github/rate-limit)" != 401                               # route publique : aucune clé demandée
+          test "$(code $URL/_admin/routes)" = 401                                    # administration fermée sans clé
+          test "$(code -H "X-Admin-Key: $CLIENT_KEY" $URL/_admin/routes)" = 401      # une clé client n'ouvre pas l'administration
+          test "$(code -H "X-Admin-Key: $ADMIN_KEY" $URL/_admin/routes)" = 200
+          details=$(curl -fsS -H "X-Admin-Key: $ADMIN_KEY" $URL/_admin/routes/details)
+          grep -q '"state": *"ok"' <<<"$details"
+          # Aucune clé ni dans l'administration ni dans les logs (un `!` ne ferait pas échouer l'étape)
+          if grep -qF -e "$CLIENT_KEY" -e "$ADMIN_KEY" <<<"$details"; then
+            echo "une clé figure dans l'administration"; exit 1
+          fi
+          if grep -qF -e "$CLIENT_KEY" -e "$ADMIN_KEY" <<<"$(docker logs gw 2>&1)"; then
+            echo "une clé figure dans les logs"; exit 1
+          fi
 
       - name: Transformation (JMESPath et Python) dans le conteneur durci
         run: |
           mkdir -p smoke/config/routes smoke/upstream
           echo '[{"name":"b","parent":{"name":"T_x"}},{"name":"a","parent":null}]' > smoke/upstream/teams.json
           echo '{"path":"/jm","upstream":"http://127.0.0.1:18999/teams.json","public":true,"transform":"[?parent].parent.name","inject_data":{"prepend":["Tous"]}}' > smoke/config/routes/jm.json
-          echo '{"path":"/py","upstream":"http://127.0.0.1:18999/teams.json","public":true,"transform_python":"result = sorted({t[\"parent\"][\"name\"] for t in data if t.get(\"parent\")})"}' > smoke/config/routes/py.json
+          cat > smoke/config/routes/py.json <<'JSON'
+          {
+            "path": "/py",
+            "upstream": "http://127.0.0.1:18999/teams.json",
+            "public": true,
+            "transform_python": "result = sorted({t['parent']['name'] for t in data if t.get('parent')})"
+          }
+          JSON
           python3 -m http.server 18999 --bind 127.0.0.1 --directory smoke/upstream > /dev/null 2>&1 &
           docker run -d --name gw2 --network host -e PORT=18008 -e ALLOW_PYTHON_TRANSFORM=true \
             --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
             -v "$PWD/smoke/config:/code/config:ro" -v apigw-smoke-cache2:/code/cache apigw:smoke
-          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18008/health && break; sleep 1; done
-          curl -fsS http://127.0.0.1:18008/health | grep -q '"status":"ok"'
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:18008/health && break; sleep 1; done
+          grep -q '"status":"ok"' <<<"$(curl -fsS http://127.0.0.1:18008/health)"
           test "$(curl -fsS http://127.0.0.1:18008/jm)" = '["Tous","T_x"]'
           test "$(curl -fsS http://127.0.0.1:18008/py)" = '["T_x"]'  # processus isolé, utilisateur 10001, rootfs en lecture seule
+
+      - name: Fichiers déposés dans le conteneur durci (lecture seule, dépôt atomique, 304)
+        run: |
+          mkdir -p smoke/files smoke/config3/routes
+          chmod 755 smoke/files
+          echo '{"path":"/files/{project}","local_file":"{project}/export.json","public":true}' > smoke/config3/routes/f.json
+          docker run -d --name gw3 --network host -e PORT=18009 \
+            --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$PWD/smoke/config3:/code/config:ro" -v "$PWD/smoke/files:/code/files:ro" \
+            -v apigw-smoke-cache3:/code/cache apigw:smoke
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:18009/health && break; sleep 1; done
+          grep -q '"files":{"routes":1,"ready":true,"errors":0}' <<<"$(curl -fsS http://127.0.0.1:18009/health)"
+          sh scripts/smoke-files.sh http://127.0.0.1:18009 smoke/files
+          grep -q 'fichier déposé refusé' <<<"$(docker logs gw3 2>&1)"  # le dépôt invalide a été signalé
 
       - name: Logs des conteneurs (en cas d'échec)
         if: failure()
         run: |
           docker logs gw || true
           docker logs gw2 || true
+          docker logs gw3 || true
 
       - name: Connexion à ghcr.io
         if: github.event_name == 'push'

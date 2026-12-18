@@ -1,0 +1,13 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "Export JSON des jobs d'un projet Rundeck : un tableau de définitions, chacune avec au moins un nom. Les autres champs sont libres.",
+  "type": "array",
+  "items": {
+    "type": "object",
+    "required": ["name"],
+    "properties": {
+      "name": { "type": "string", "minLength": 1 },
+      "group": { "type": ["string", "null"] }
+    }
+  }
+}

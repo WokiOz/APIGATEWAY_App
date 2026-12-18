@@ -1,0 +1,20 @@
+# Contrôle de style des fichiers YAML du dépôt (workflows, compose, playbook) : `yamllint .`
+extends: default
+
+rules:
+  document-start: disable # les workflows et le compose ne commencent pas par « --- »
+  line-length:
+    max: 200 # les commandes des étapes `run:` sont longues
+    level: warning
+  truthy:
+    check-keys: false # la clé `on:` des workflows
+  comments:
+    min-spaces-from-content: 1
+  comments-indentation: disable
+  braces:
+    max-spaces-inside: 1
+  brackets:
+    max-spaces-inside: 1
+  octal-values: # exigé par ansible-lint : « 0755 » entre guillemets, jamais un octal implicite
+    forbid-implicit-octal: true
+    forbid-explicit-octal: true

@@ -62,7 +62,7 @@ def test_schema_errors_are_clear_and_never_quote_values(env, fields, expected):
 
 def test_missing_required_field(env):
     env.raw("routes/x.json", '{"path": "/x"}')
-    assert "champ requis manquant : upstream" in load(env).errors[0].message
+    assert "`upstream` (API amont) ou `local_file` (fichier déposé)" in load(env).errors[0].message
 
 
 @pytest.mark.parametrize(

@@ -1,0 +1,51 @@
+---
+# Valeurs par défaut du rôle : la priorité la plus basse, toute variable de l'inventaire ou de
+# `-e` les remplace.
+
+apigw_dir: /srv/apigw # dossier d'installation sur le serveur
+apigw_port: 18007
+apigw_engine: docker # docker (« docker compose ») ou podman (« podman-compose »)
+apigw_image_tag: latest
+apigw_log_level: INFO
+apigw_allow_python_transform: false
+apigw_selinux: false # true : options de montage « z » (SELinux actif)
+apigw_env: {} # autres réglages de .env.example (nom: valeur) ; jamais de secret
+
+# Utilisateur qui possède config/ (celui qui s'y connecte en SSH pour synchroniser les routes).
+apigw_owner: "{{ ansible_user }}"
+
+# Utilisateur du conteneur : il lit secrets/. Ne changez ces valeurs que si l'image a été
+# reconstruite avec un autre uid.
+apigw_uid: 10001
+apigw_gid: 10001
+
+# Fichiers déposés : qui peut y écrire (ex. un groupe « rundeck » et le mode 2775).
+apigw_files_owner: "{{ apigw_owner }}"
+apigw_files_group: ""
+apigw_files_mode: "0755"
+
+# Certificats d'entreprise à copier dans certs/ (dossier local), vide = rien à copier.
+apigw_certs_src: ""
+
+# Copié tel quel sur le serveur (par défaut : celui de ce dépôt).
+apigw_compose_src: "{{ playbook_dir }}/../../docker-compose.yml"
+
+# Les secrets : un dossier de la machine qui lance Ansible, avec un fichier par secret. Le nom du
+# fichier est le nom du secret (${secret:NOM} dans une route), son contenu la valeur : il est copié
+# tel quel dans secrets/ du serveur. Aucune valeur ne passe par une variable Ansible, qui
+# évaluerait un « {{ » et convertirait « true » ou « null ». Vide : rien à déposer.
+apigw_secrets_src: ""
+
+# Registre d'images privé (ghcr.io). Vide = image publique, pas de connexion. Le mot de passe est
+# lu dans un fichier de la machine qui lance Ansible (même raison que pour les secrets).
+apigw_registry: ghcr.io
+apigw_registry_user: ""
+apigw_registry_password_file: ""
+
+apigw_pull: true # télécharger l'image avant de démarrer
+apigw_require_healthy: true # échouer si /health répond autre chose que « ok »
+apigw_health_retries: 30
+apigw_health_delay: 2
+
+# La commande du moteur, selon apigw_engine.
+apigw_compose: "{{ 'docker compose' if apigw_engine == 'docker' else 'podman-compose' }}"

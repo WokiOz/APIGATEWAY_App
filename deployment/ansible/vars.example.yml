@@ -1,0 +1,39 @@
+---
+# Copiez ce fichier (vars.yml) dans votre dépôt de configuration et adaptez-le.
+# Seules les valeurs qui changent des défauts sont nécessaires ; voir roles/apigw/defaults/main.yml.
+# Ce fichier ne contient JAMAIS de secret : ils sont des fichiers, un dossier `apigw_secrets_src`
+# (voir deployment/README.md).
+
+apigw_dir: /srv/apigw
+apigw_port: 18007
+apigw_engine: docker          # ou podman (en root : voir deployment/README.md pour Podman sans privilèges)
+apigw_image_tag: latest       # un numéro de version fige l'image ; latest suit la branche principale
+apigw_log_level: INFO
+
+# Doit être la même valeur que la validation de la configuration (variable de dépôt
+# APIGW_ALLOW_PYTHON_TRANSFORM dans les workflows fournis).
+apigw_allow_python_transform: false
+
+# Autres réglages de .env.example (nom: valeur), par exemple :
+# apigw_env:
+#   CACHE_MAX_MB: 1000
+#   MAX_FILE_SIZE_MB: 20
+
+# Serveur avec SELinux actif (Podman sur RHEL, Fedora…)
+# apigw_selinux: true
+
+# Connexion directe en root : pas de sudo à utiliser (par défaut, le playbook passe root avec sudo).
+# apigw_become: false
+
+# Autorités de certification d'entreprise (*.crt, *.pem, *.cer) à copier dans certs/ :
+# un dossier de la machine qui lance Ansible.
+# apigw_certs_src: "{{ playbook_dir }}/../../certs"
+
+# Producteurs de fichiers déposés (ex. Rundeck) : ils doivent pouvoir écrire dans files/.
+# apigw_files_group: rundeck
+# apigw_files_mode: "2775"
+
+# Image privée sur ghcr.io : un compte, et un fichier (de la machine qui lance Ansible) qui
+# contient un jeton avec le droit « read:packages ».
+# apigw_registry_user: mon-compte
+# apigw_registry_password_file: /chemin/registry-password

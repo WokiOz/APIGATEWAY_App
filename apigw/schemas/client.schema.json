@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Consommateur de la gateway (clé d'API)",
+  "description": "Un fichier = un consommateur : config/clients/<nom>.json. Il envoie sa clé dans l'en-tête X-API-Key et n'atteint que les chemins de \"routes\". La clé n'est jamais écrite ici : \"${secret:NOM}\". Tout champ inconnu est refusé.",
+  "type": "object",
+  "required": ["name", "key", "routes"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "name": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$",
+      "description": "nom du consommateur (il apparaît dans les logs) : lettres, chiffres, - et _, sans commencer par _ (64 caractères max)"
+    },
+    "description": { "type": "string", "maxLength": 300 },
+    "key": {
+      "type": "string",
+      "pattern": "^\\$\\{secret:[A-Za-z0-9_]{1,64}\\}$",
+      "description": "une référence ${secret:NOM} : la clé ne s'écrit jamais dans ce fichier"
+    },
+    "routes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "uniqueItems": true,
+      "description": "chemins que ce consommateur peut appeler ; * remplace n'importe quelle suite de caractères (ex. /github/*)",
+      "items": {
+        "type": "string",
+        "maxLength": 200,
+        "pattern": "^/[A-Za-z0-9._~@+:,=*/-]+$",
+        "description": "chemin commençant par /, où * remplace n'importe quelle suite de caractères (ex. /github/* ou /rundeck/projects/prod/*)"
+      }
+    }
+  }
+}
